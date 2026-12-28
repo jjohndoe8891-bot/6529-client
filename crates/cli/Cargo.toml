@@ -26,7 +26,7 @@ serde_json = "=1.0.157"
 [dev-dependencies]
 # The HTTP client the desktop host uses, against `c6529 serve`
 # (tests/serve.rs); the core's pin and features, so nothing new is built.
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gzip"] }
 
 # Process memory for the measurements (GetProcessMemoryInfo): one unsafe
 # call, in src/memory.rs. Win32_System_Console only for the Ctrl-Break test

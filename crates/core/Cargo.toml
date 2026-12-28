@@ -17,7 +17,7 @@ client-events = { path = "../events" }
 # SQLite, compiled in: the local wave and message store.
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 # HTTPS client for today's 6529.io API (rustls with ring and webpki roots; no OpenSSL).
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gzip"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 getrandom = "=0.4.3"

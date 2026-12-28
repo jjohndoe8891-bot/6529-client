@@ -28,4 +28,4 @@ serde_json = "=1.0.157"
 # the graph (the vendored MLS device's); RSA-PSS decoding is in arweave.rs.
 num-bigint = "=0.4.8"
 # HTTPS for public gateways: the core's client (rustls, no OpenSSL).
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gzip"] }
