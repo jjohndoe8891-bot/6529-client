@@ -34,7 +34,7 @@ aes-gcm = "=0.10.3"
 # HKDF-SHA256 and SHA-256 for the history backup (the web's WebCrypto HKDF
 # and digest); both already in the graph at these versions.
 hkdf = "=0.13.0"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 getrandom = "=0.4.3"
 zeroize = "=1.9.1"
 # Unicode NFC for received attachment names (the web's

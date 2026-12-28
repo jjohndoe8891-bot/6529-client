@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 # Wire formats shared with the signer (the Arweave transaction and deep hash).
 client-codec = { path = "../codec" }
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 # The cache index: the same SQLite build as client-core (one sqlite3 per graph).
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 # 6529-e2ee-blob-v1: AES-256-GCM, the version already in the graph (the

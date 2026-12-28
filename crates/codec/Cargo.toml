@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
 sha3 = "=0.12.0"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 hmac = "=0.13.0"
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
 serde = { version = "=1.0.230", features = ["derive"] }
