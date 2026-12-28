@@ -21,7 +21,7 @@ rusqlite = { version = "=0.41.1", features = ["bundled"] }
 # vendored MLS device's), so nothing new is compiled.
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
 zeroize = "=1.9.1"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 # Attachment references (the web's JSON) and Arweave headers.
 serde_json = "=1.0.157"
 # Arweave RSA-PSS verification: s^e mod n on public values only. Already in

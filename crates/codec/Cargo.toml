@@ -22,4 +22,4 @@ serde_json = "=1.0.157"
 
 [dev-dependencies]
 # Fresh keys in tests instead of fixed values; the same pin as the signer.
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"

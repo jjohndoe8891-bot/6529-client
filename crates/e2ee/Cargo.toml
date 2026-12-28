@@ -35,7 +35,7 @@ aes-gcm = "=0.10.3"
 # and digest); both already in the graph at these versions.
 hkdf = "=0.13.0"
 sha2 = "=0.11.1"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 zeroize = "=1.9.1"
 # Unicode NFC for received attachment names (the web's
 # safeAttachmentName); ICU4X, at the version already in Cargo.lock.

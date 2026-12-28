@@ -24,4 +24,4 @@ tungstenite = { version = "=0.30.0", features = ["rustls-tls-webpki-roots"] }
 # The tests' fixtures sign with fresh random keys; delivery never signs.
 k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"

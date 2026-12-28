@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 serde_json = "=1.0.157"
 # The 256-bit API token.
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 
 # Signal handlers (SIGTERM, SIGINT, SIGHUP) that write to a self-pipe: one
 # unsafe module, src/signals.rs. Also O_NOFOLLOW and the errno constants in
