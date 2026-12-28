@@ -16,7 +16,7 @@ workspace = true
 client-codec = { path = "../codec" }
 sha2 = "=0.11.1"
 # The cache index: the same SQLite build as client-core (one sqlite3 per graph).
-rusqlite = { version = "=0.41.1", features = ["bundled"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
 # 6529-e2ee-blob-v1: AES-256-GCM, the version already in the graph (the
 # vendored MLS device's), so nothing new is compiled.
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }

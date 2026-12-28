@@ -25,7 +25,7 @@ client-mls = { path = "../mls" }
 # Manager); nothing here talks to the signer process.
 client-signer = { path = "../signer" }
 # The encrypted state store (the same pin and build as client-core's store).
-rusqlite = { version = "=0.41.1", features = ["bundled"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 # AES-256-GCM for state at rest; already in the graph at this version
