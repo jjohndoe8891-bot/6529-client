@@ -20,7 +20,7 @@ getrandom = "=0.4.3"
 # unsafe module, src/signals.rs. Also O_NOFOLLOW and the errno constants in
 # src/server.rs (no unsafe there).
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.190"
+libc = "=0.2.192"
 
 # The console control handler (Ctrl-C, Ctrl-Break, console close): the same
 # module.
