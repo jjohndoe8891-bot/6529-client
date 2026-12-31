@@ -59,6 +59,8 @@ pub struct LiveSync<'a> {
     /// A drop may have been missed: no catch-up has completed yet, or
     /// something failed since the last one.
     behind: bool,
+    /// A failed catch-up may already have moved coverage beyond this page.
+    pending_refresh: Option<i64>,
 }
 
 impl std::fmt::Debug for LiveSync<'_> {
@@ -78,6 +80,7 @@ impl<'a> LiveSync<'a> {
             wave: wave.into(),
             stats: LiveStats::default(),
             behind: true,
+            pending_refresh: None,
         }
     }
 
@@ -85,12 +88,20 @@ impl<'a> LiveSync<'a> {
     pub fn resync(&mut self, store: &mut Store) -> Result<Effect, SyncError> {
         self.behind = true;
         let previous = store.coverage(&self.wave)?.last().map(|r| r.1);
+        let mut recovered = 0;
+        if let Some(top) = self.pending_refresh
+            && Some(top) != previous
+        {
+            recovered = self.syncer.refresh_recent(store, &self.wave, top)?;
+        }
+        self.pending_refresh = previous;
         let mut r = self.syncer.catch_up(store, &self.wave)?;
         let g = self.syncer.repair_gaps(store, &self.wave)?;
-        r.inserted += g.inserted;
+        r.inserted += g.inserted + recovered;
         if let Some(top) = previous {
             r.inserted += self.syncer.refresh_recent(store, &self.wave, top)?;
         }
+        self.pending_refresh = None;
         self.behind = false;
         self.stats.resyncs += 1;
         Ok(Effect::Resynced {
@@ -249,6 +260,38 @@ mod tests {
             Effect::Stored { new: false, .. }
         ));
         assert_eq!(store.count("w").unwrap(), 45);
+    }
+
+    fn refresh_after_burst(fail: bool) {
+        let api = FakeApi::default();
+        api.add("w", 10);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(100_000);
+        }
+        api.add("w", 205);
+        *api.fail_refresh.lock().unwrap() = fail;
+        assert_eq!(
+            live.handle(&mut store, &Inbound::Reconnected).is_err(),
+            fail
+        );
+        assert_eq!(store.count("w").unwrap(), 215);
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        assert_eq!(store.get("w", "w-1").unwrap().unwrap().content, "edited");
+    }
+
+    #[test]
+    fn refresh_after_a_burst() {
+        refresh_after_burst(false);
+    }
+
+    #[test]
+    fn refresh_after_a_burst_and_a_failed_refresh() {
+        refresh_after_burst(true);
     }
 
     #[test]
