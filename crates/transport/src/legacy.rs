@@ -14,7 +14,9 @@
 //!   fresh access token; a same-identity token re-authenticates the open
 //!   connection in place (`ws::WsTransport::reauthenticate`). After the
 //!   server refuses a token the link is `Failed` until a newer one arrives.
-//!   A token of another account ends the drop lookups of the previous one.
+//!   A token of another account ends the drop lookups of the previous one
+//!   and starts a new session: nothing read before it is sent afterwards,
+//!   and signals already sent carry the old session.
 //! - **E2EE hints.** `E2EE_*` frames become `Wake` signals with
 //!   [`WakeReason::E2ee`] for `Inbox` subscriptions. This path has no inbox
 //!   addresses: the socket is authenticated as the profile, so an `Inbox`
@@ -188,6 +190,9 @@ struct Shared {
     /// Goes up when the account changes or the adapter closes. The pump keeps
     /// its own copy, which stays behind until the socket has the new token.
     epoch: u64,
+    /// Counts changes from one known account to another; every signal
+    /// carries it. Closing keeps it, so that waiting signals stay valid.
+    session: u64,
     drop_next: usize,
     fail_publishes: usize,
     stats: LegacyStats,
@@ -198,8 +203,8 @@ enum Cmd {
     Subscribe(Option<String>),
     Typing,
     Kill,
-    /// A token, and the epoch of its account.
-    Reauthenticate(String, u64),
+    /// A token, and the epoch and session of its account.
+    Reauthenticate(String, u64, u64),
     Close,
 }
 
@@ -269,6 +274,7 @@ impl LegacyAdapter {
             pending_refs: HashMap::new(),
             identity: socket.identity(),
             epoch: 0,
+            session: 0,
             drop_next: 0,
             fail_publishes: 0,
             stats: LegacyStats::default(),
@@ -323,15 +329,22 @@ impl LegacyAdapter {
     /// ends every drop lookup of the previous account: none of their answers
     /// is delivered once this returns. While the account is not known, a
     /// token counts as another account's.
+    ///
+    /// Between two known accounts, no other event read for the previous one
+    /// is sent either. Signals sent before this call stay in their channels
+    /// with the old [`Tagged::session`].
     pub fn reauthenticate(&self, token: String) {
         let mut s = lock(&self.shared);
         let identity = Some(identity_key(Some(&token)));
         if s.identity != identity {
+            if s.identity.is_some() {
+                s.session += 1;
+            }
             s.identity = identity;
             end_lookups(&mut s);
         }
         // Sent under the lock: the socket gets the tokens in this order.
-        self.command(Cmd::Reauthenticate(token, s.epoch));
+        self.command(Cmd::Reauthenticate(token, s.epoch, s.session));
     }
 
     /// The socket's counters (connects, reconnects, in-place re-auths), as
@@ -420,12 +433,14 @@ fn emit_to(
     pick: impl Fn(&SubEntry) -> bool,
     make: impl Fn(SubId) -> Signal,
 ) {
+    let session = shared.session;
     shared.subs.retain(|s| {
         !pick(s)
             || s.to
                 .send(Tagged {
                     source: source.clone(),
                     sub: s.id,
+                    session,
                     signal: make(s.id),
                     received,
                 })
@@ -534,11 +549,16 @@ fn handle(
     source: &SourceId,
     rest: &dyn LegacyRest,
     shared: &Mutex<Shared>,
-    epoch: u64,
+    (epoch, session): (u64, u64),
     ev: Inbound,
     received: Instant,
 ) {
     let mut s = lock(shared);
+    if s.session != session {
+        // Read for the previous account. The new connection's `Resync`
+        // catches up.
+        return;
+    }
     match ev {
         Inbound::Drop {
             drop, prev_serial, ..
@@ -779,7 +799,8 @@ fn pump(
     mut socket: Box<dyn LegacySocket>,
 ) {
     let mut active = None;
-    let mut epoch = 0;
+    // The epoch and session of the frames the socket returns now.
+    let mut current = (0, 0);
     loop {
         loop {
             match commands.try_recv() {
@@ -790,9 +811,9 @@ fn pump(
                     let _ = socket.send_typing();
                 }
                 Ok(Cmd::Kill) => socket.kill(),
-                Ok(Cmd::Reauthenticate(token, of)) => {
+                Ok(Cmd::Reauthenticate(token, epoch, session)) => {
                     socket.reauthenticate(token);
-                    epoch = of;
+                    current = (epoch, session);
                 }
                 Ok(Cmd::Close) | Err(TryRecvError::Disconnected) => {
                     lock(shared).status = LinkStatus::Closed;
@@ -806,7 +827,7 @@ fn pump(
             Ok(Some(ev)) => {
                 let received = Instant::now();
                 lock(shared).stats.frames += 1;
-                handle(source, rest.as_ref(), shared, epoch, ev, received);
+                handle(source, rest.as_ref(), shared, current, ev, received);
             }
             Ok(None) => {}
             Err(e) => {
@@ -818,9 +839,9 @@ fn pump(
                 // A refused token: wait for a newer one (or the end).
                 loop {
                     match commands.recv() {
-                        Ok(Cmd::Reauthenticate(token, of)) => {
+                        Ok(Cmd::Reauthenticate(token, epoch, session)) => {
                             socket.reauthenticate(token);
-                            epoch = of;
+                            current = (epoch, session);
                             lock(shared).status = LinkStatus::Reconnecting;
                             break;
                         }
@@ -839,6 +860,10 @@ fn pump(
         }
         let mut s = lock(shared);
         s.ws = socket.ws_stats();
+        if s.identity.is_none() {
+            // The link was not open when the adapter started.
+            s.identity = socket.identity();
+        }
         if !matches!(s.status, LinkStatus::Failed(_) | LinkStatus::Closed) {
             s.status = if socket.is_connected() {
                 LinkStatus::Open
@@ -891,6 +916,10 @@ impl Transport for LegacyAdapter {
 
     fn posting_account(&self) -> Option<String> {
         self.rest.posting_account()
+    }
+
+    fn session(&self) -> u64 {
+        lock(&self.shared).session
     }
 
     fn publish(&self, e: &SignedEvent) -> Result<PublishAck, TransportError> {

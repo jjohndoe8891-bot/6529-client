@@ -283,6 +283,9 @@ pub enum Signal {
 pub struct Tagged {
     pub source: SourceId,
     pub sub: SubId,
+    /// The source's account session when it was read
+    /// ([`crate::ports::Transport::session`]).
+    pub session: u64,
     pub signal: Signal,
     pub received: Instant,
 }
