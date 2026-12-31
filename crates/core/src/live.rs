@@ -1135,4 +1135,156 @@ mod tests {
         live.resync(&mut store).unwrap();
         assert!(store.holds_serial("w", missed).unwrap());
     }
+
+    /// Ten drops in a store on disk, the first edited while offline, 205 new
+    /// ones. Twelve reconnects fail on the old page (or on every older page),
+    /// with three pushes after each. The store is closed and reopened, in
+    /// the middle too when `twice`. Then the pages work again.
+    fn second_check(name: &str, error: fn() -> ApiError, all: bool, twice: bool) -> (usize, usize, usize, bool, usize) {
+        let dir = std::env::temp_dir().join(format!("second-check-{name}-{all}-{twice}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let api = FakeApi::default();
+        let old = api.add("w", 10)[9];
+        let mut store = Store::open(&path).unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        let id = {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(1_000_000);
+            drops[0].id.clone()
+        };
+        api.add("w", 205);
+        *api.fail_older.lock().unwrap() = Some((if all { None } else { Some(old + 1) }, error));
+        let (mut late, mut push_errors, mut failed) = (0, 0, 0);
+        for round in 0..12 {
+            failed += usize::from(live.handle(&mut store, &Inbound::Reconnected).is_err());
+            for _ in 0..3 {
+                let last = api.drops.lock().unwrap().last().unwrap().serial_no;
+                let serial = api.add("w", 1)[0];
+                let mut ev = frame(&api, "w", serial);
+                if let Inbound::Drop { prev_serial, .. } = &mut ev {
+                    *prev_serial = Some(Some(last));
+                }
+                push_errors += usize::from(live.handle(&mut store, &ev).is_err());
+            }
+            let there = api.drops.lock().unwrap().len();
+            late += there - store.count("w").unwrap() as usize;
+            if twice && round == 5 {
+                drop(store);
+                store = Store::open(&path).unwrap();
+                live = LiveSync::new(&api, "w");
+            }
+        }
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        *api.fail_older.lock().unwrap() = None;
+        let mut live = LiveSync::new(&api, "w");
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        let edited = store.get("w", &id).unwrap().unwrap().content == "edited";
+        let left = store.refresh_points("w").unwrap().len();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+        (failed, late, push_errors, edited, left)
+    }
+
+    #[test]
+    fn second_check_grid() {
+        let kinds: [(&str, fn() -> ApiError); 4] = [
+            ("429", || ApiError::Http { status: 429, body: String::new() }),
+            ("500", || ApiError::Http { status: 500, body: String::new() }),
+            ("503", || ApiError::Http { status: 503, body: String::new() }),
+            ("network", || ApiError::Network("offline".into())),
+        ];
+        let mut bad = 0;
+        for (name, error) in kinds {
+            for all in [false, true] {
+                for twice in [false, true] {
+                    let r = second_check(name, error, all, twice);
+                    println!("GRID {name} all_pages={all} reopened_twice={twice}: failed_reconnects={} late={} push_errors={} edit_arrives={} points_left={}", r.0, r.1, r.2, r.3, r.4);
+                    bad += usize::from(r != (12, 0, 0, true, 0));
+                }
+            }
+        }
+        assert_eq!(bad, 0);
+    }
+
+    /// The old page fails for four seconds. Every 0.1 seconds a disturbance
+    /// and a new drop arrive. Then the page works again; nobody reconnects.
+    /// Tries are due at 0, 1, 3 and 7 seconds.
+    fn wait_check(error: fn() -> ApiError, prev: bool, disturb: Inbound) -> (usize, usize, f32, usize) {
+        let api = FakeApi::default();
+        let old = api.add("w", 10)[9];
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        let id = {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(1_000_000);
+            drops[0].id.clone()
+        };
+        api.add("w", 205);
+        *api.fail_older.lock().unwrap() = Some((Some(old + 1), error));
+        let start = Instant::now();
+        let _ = live.handle(&mut store, &Inbound::Reconnected);
+        let mut late = 0;
+        let mut arrived = f32::NAN;
+        while start.elapsed() < Duration::from_secs(12) {
+            if start.elapsed() > Duration::from_secs(4) {
+                *api.fail_older.lock().unwrap() = None;
+            }
+            let _ = live.handle(&mut store, &disturb);
+            let last = api.drops.lock().unwrap().last().unwrap().serial_no;
+            let serial = api.add("w", 1)[0];
+            let mut ev = frame(&api, "w", serial);
+            if let Inbound::Drop { prev_serial, .. } = &mut ev {
+                *prev_serial = prev.then_some(Some(last));
+            }
+            live.handle(&mut store, &ev).unwrap();
+            let there = api.drops.lock().unwrap().len();
+            late += there - store.count("w").unwrap() as usize;
+            if store.get("w", &id).unwrap().unwrap().content == "edited" {
+                arrived = start.elapsed().as_secs_f32();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let failed = *api.older_failed.lock().unwrap() as usize;
+        // Without another disturbance the next drop finds nothing left.
+        std::thread::sleep(Duration::from_millis(50));
+        let left = store.refresh_points("w").unwrap().iter().filter(|p| **p == old).count();
+        (failed, late, arrived, left)
+    }
+
+    #[test]
+    fn wait_check_grid() {
+        let kinds: [(&str, fn() -> ApiError); 3] = [
+            ("429", || ApiError::Http { status: 429, body: String::new() }),
+            ("503", || ApiError::Http { status: 503, body: String::new() }),
+            ("network", || ApiError::Network("offline".into())),
+        ];
+        let mut runs = Vec::new();
+        for (name, error) in kinds {
+            for prev in [false, true] {
+                for (what, disturb) in [
+                    ("unreadable", Inbound::Other("unparseable".into())),
+                    ("resync", Inbound::ResyncRequired),
+                ] {
+                    runs.push((name, prev, what, std::thread::spawn(move || wait_check(error, prev, disturb))));
+                }
+            }
+        }
+        let mut bad = 0;
+        for (name, prev, what, run) in runs {
+            let (failed, late, arrived, left) = run.join().unwrap();
+            // Three tries fail; the fourth, after about 7 seconds, works.
+            let good = failed == 3 && late == 0 && (6.5..9.5).contains(&arrived) && left == 0;
+            println!("CLOCK {name} prev={prev} {what}: failed_reads={failed} late={late} edit_after={arrived:.1}s old_point_left={left} good={good}");
+            bad += usize::from(!good);
+        }
+        assert_eq!(bad, 0);
+    }
 }
