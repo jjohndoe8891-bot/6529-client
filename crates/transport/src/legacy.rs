@@ -14,6 +14,7 @@
 //!   fresh access token; a same-identity token re-authenticates the open
 //!   connection in place (`ws::WsTransport::reauthenticate`). After the
 //!   server refuses a token the link is `Failed` until a newer one arrives.
+//!   A token of another account ends the drop lookups of the previous one.
 //! - **E2EE hints.** `E2EE_*` frames become `Wake` signals with
 //!   [`WakeReason::E2ee`] for `Inbox` subscriptions. This path has no inbox
 //!   addresses: the socket is authenticated as the profile, so an `Inbox`
@@ -35,6 +36,7 @@
 use crate::model::*;
 use crate::ports::{SyncIndex, Transport};
 use client_core::api::{Api, ApiError, DropRecord, HttpApi, Page as ApiPage};
+use client_core::session::identity_key;
 use client_core::transport::{Inbound, Transport as FrameSource};
 use client_core::ws::{Purpose, STAGING_WS, WsError, WsOptions, WsStats, WsTransport};
 use client_events::verify::SignedEvent;
@@ -105,6 +107,11 @@ pub trait LegacySocket: FrameSource + Send {
     fn reauthenticate(&mut self, token: String) {
         let _ = token;
     }
+    /// Who the link is authenticated as (`session::identity_key`), when the
+    /// socket can say.
+    fn identity(&self) -> Option<String> {
+        None
+    }
     /// The socket's own counters, when it has them.
     fn ws_stats(&self) -> Option<WsStats> {
         None
@@ -123,6 +130,9 @@ impl LegacySocket for WsTransport {
     }
     fn reauthenticate(&mut self, token: String) {
         WsTransport::reauthenticate(self, token);
+    }
+    fn identity(&self) -> Option<String> {
+        WsTransport::identity(self).map(str::to_string)
     }
     fn ws_stats(&self) -> Option<WsStats> {
         Some(self.stats)
@@ -148,12 +158,36 @@ struct SubEntry {
     to: Sender<Tagged>,
 }
 
+/// Failed lookups kept for a retry. Beyond it only the resync runs, and
+/// history after the cursor can miss an edit of an older drop.
+const MAX_PENDING: usize = 256;
+/// The longest delay scheduled between two retries of one lookup.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+/// A drop whose lookup failed, by ID in [`Shared`].
+struct PendingRef {
+    wave: String,
+    /// The subscriptions that followed the Wave when the reference arrived.
+    subs: Vec<SubId>,
+    due: Instant,
+    delay: Duration,
+    generation: u64,
+}
+
 struct Shared {
     status: LinkStatus,
     next_sub: SubId,
     subs: Vec<SubEntry>,
     /// Highest serial delivered (or resumed from), per lowercase wave id.
     hwm: HashMap<String, i64>,
+    /// Lookups to try again. A resync starts after the cursor and misses
+    /// edits of drops already stored.
+    pending_refs: HashMap<String, PendingRef>,
+    /// The account of the last token handed over; `None` until it is known.
+    identity: Option<String>,
+    /// Goes up when the account changes or the adapter closes. The pump keeps
+    /// its own copy, which stays behind until the socket has the new token.
+    epoch: u64,
     drop_next: usize,
     fail_publishes: usize,
     stats: LegacyStats,
@@ -164,7 +198,8 @@ enum Cmd {
     Subscribe(Option<String>),
     Typing,
     Kill,
-    Reauthenticate(String),
+    /// A token, and the epoch of its account.
+    Reauthenticate(String, u64),
     Close,
 }
 
@@ -231,6 +266,9 @@ impl LegacyAdapter {
             next_sub: 1,
             subs: Vec::new(),
             hwm: HashMap::new(),
+            pending_refs: HashMap::new(),
+            identity: socket.identity(),
+            epoch: 0,
             drop_next: 0,
             fail_publishes: 0,
             stats: LegacyStats::default(),
@@ -239,7 +277,7 @@ impl LegacyAdapter {
         let (tx, rx) = mpsc::channel();
         let pump = {
             let (id, rest, shared) = (id.clone(), rest.clone(), shared.clone());
-            std::thread::spawn(move || pump(&id, rest.as_ref(), &shared, &rx, socket))
+            std::thread::spawn(move || pump(&id, rest, &shared, &rx, socket))
         };
         LegacyAdapter {
             id,
@@ -279,9 +317,21 @@ impl LegacyAdapter {
     }
 
     /// Hands the socket a fresh access token (a rotated session token). The
-    /// REST side's token is the caller's to update.
+    /// REST side's token is the caller's to update, before this call.
+    ///
+    /// Another account's token (by the rule of `WsTransport::reauthenticate`)
+    /// ends every drop lookup of the previous account: none of their answers
+    /// is delivered once this returns. While the account is not known, a
+    /// token counts as another account's.
     pub fn reauthenticate(&self, token: String) {
-        self.command(Cmd::Reauthenticate(token));
+        let mut s = lock(&self.shared);
+        let identity = Some(identity_key(Some(&token)));
+        if s.identity != identity {
+            s.identity = identity;
+            end_lookups(&mut s);
+        }
+        // Sent under the lock: the socket gets the tokens in this order.
+        self.command(Cmd::Reauthenticate(token, s.epoch));
     }
 
     /// The socket's counters (connects, reconnects, in-place re-auths), as
@@ -293,6 +343,7 @@ impl LegacyAdapter {
     /// Closes the adapter for good (status `Closed`): 6529.io is gone for
     /// this client, and a `DeliveryManager` fails over to other sources.
     pub fn close(&self) {
+        end_lookups(&mut lock(&self.shared));
         self.command(Cmd::Close);
     }
 
@@ -360,6 +411,7 @@ fn emit(
                 })
                 .is_ok()
     });
+    prune_refs(shared);
 }
 
 fn emit_all(
@@ -380,6 +432,25 @@ fn emit_all(
                 })
                 .is_ok()
     });
+    prune_refs(shared);
+}
+
+/// Forgets the retries whose subscriptions have all ended, even if a later
+/// one follows the same Wave. A failed send can end a subscription too.
+fn prune_refs(shared: &mut Shared) {
+    let subs = &shared.subs;
+    shared.pending_refs.retain(|_, p| any_open(subs, &p.subs));
+}
+
+fn any_open(subs: &[SubEntry], ids: &[SubId]) -> bool {
+    subs.iter().any(|x| ids.contains(&x.id))
+}
+
+/// Ends the queued and running lookups. A running one finds its entry gone
+/// or the epoch changed, and its answer is ignored.
+fn end_lookups(shared: &mut Shared) {
+    shared.epoch += 1;
+    shared.pending_refs.clear();
 }
 
 fn deliver_drop(
@@ -390,6 +461,7 @@ fn deliver_drop(
     prev: Option<Option<i64>>,
     frame: LegacyFrameKind,
 ) {
+    shared.pending_refs.remove(&drop.id);
     let wave = drop.wave_id.to_ascii_lowercase();
     let have = shared.hwm.get(&wave).copied();
     if let (Some(Some(p)), Some(h)) = (prev, have)
@@ -427,6 +499,7 @@ fn handle(
     source: &SourceId,
     rest: &dyn LegacyRest,
     shared: &Mutex<Shared>,
+    epoch: u64,
     ev: Inbound,
     received: Instant,
 ) {
@@ -452,17 +525,41 @@ fn handle(
         Inbound::DropRef {
             wave_id, drop_id, ..
         } => {
-            let wanted = s.subs.iter().any(|x| x.filter.has_wave(&wave_id));
-            if !wanted {
+            let subs: Vec<SubId> = s
+                .subs
+                .iter()
+                .filter(|x| x.filter.has_wave(&wave_id))
+                .map(|x| x.id)
+                .collect();
+            // Another epoch: the socket still has the previous account.
+            if subs.is_empty() || s.epoch != epoch {
                 return;
             }
             drop(s);
             let fetched = rest.drop_by_id(&drop_id);
             let mut s = lock(shared);
             s.stats.refs_fetched += 1;
+            if s.epoch != epoch || !any_open(&s.subs, &subs) {
+                return;
+            }
+            s.pending_refs.remove(&drop_id);
             match fetched {
                 Ok(d) => deliver_drop(&mut s, source, received, d, None, LegacyFrameKind::Ref),
-                Err(_) => {
+                Err(e) => {
+                    if e.retryable() && s.pending_refs.len() < MAX_PENDING {
+                        let delay = Duration::from_secs(1);
+                        let generation = s.stats.refs_fetched;
+                        s.pending_refs.insert(
+                            drop_id,
+                            PendingRef {
+                                wave: wave_id.clone(),
+                                subs,
+                                due: Instant::now() + delay,
+                                delay,
+                                generation,
+                            },
+                        );
+                    }
                     s.stats.resyncs += 1;
                     emit_all(
                         &mut s,
@@ -478,6 +575,7 @@ fn handle(
             }
         }
         Inbound::Deleted { wave_id, drop_id } => {
+            s.pending_refs.remove(&drop_id);
             let w = wave_id.clone();
             emit(
                 &mut s,
@@ -579,13 +677,88 @@ fn handle(
     }
 }
 
+/// The one lookup being retried, on its own thread so that a slow answer
+/// does not hold up the socket. Only the pump applies the result, and only
+/// if the entry has not changed since.
+struct Retry {
+    id: String,
+    generation: u64,
+    result: JoinHandle<Result<DropRecord, ApiError>>,
+}
+
+fn retry_reference(
+    source: &SourceId,
+    rest: &Arc<dyn LegacyRest + Send + Sync>,
+    shared: &Mutex<Shared>,
+    active: &mut Option<Retry>,
+) {
+    if active.as_ref().is_some_and(|job| !job.result.is_finished()) {
+        return;
+    }
+    let done = active
+        .take()
+        .map(|job| (job.id, job.generation, job.result.join()));
+    let mut s = lock(shared);
+    if let Some((id, generation, result)) = done {
+        s.stats.refs_fetched += 1;
+        if s.pending_refs
+            .get(&id)
+            .is_some_and(|p| p.generation == generation)
+            && let Some(mut pending) = s.pending_refs.remove(&id)
+        {
+            match result {
+                Ok(Ok(d)) if d.id == id && d.wave_id.eq_ignore_ascii_case(&pending.wave) => {
+                    deliver_drop(
+                        &mut s,
+                        source,
+                        Instant::now(),
+                        d,
+                        None,
+                        LegacyFrameKind::Ref,
+                    );
+                }
+                Ok(Err(e)) if e.retryable() => {
+                    pending.delay = (pending.delay * 2).min(MAX_RETRY_DELAY);
+                    pending.due = Instant::now() + pending.delay;
+                    s.pending_refs.insert(id, pending);
+                }
+                _ => {}
+            }
+        }
+    }
+    let now = Instant::now();
+    if let Some((id, p)) = s
+        .pending_refs
+        .iter()
+        .filter(|(_, p)| p.due <= now)
+        .min_by_key(|(_, p)| p.due)
+    {
+        let id = id.clone();
+        let generation = p.generation;
+        drop(s);
+        let lookup = id.clone();
+        let rest = rest.clone();
+        if let Ok(result) = std::thread::Builder::new().spawn(move || rest.drop_by_id(&lookup)) {
+            *active = Some(Retry {
+                id,
+                generation,
+                result,
+            });
+        } else {
+            lock(shared).pending_refs.remove(&id);
+        }
+    }
+}
+
 fn pump(
     source: &SourceId,
-    rest: &dyn LegacyRest,
+    rest: Arc<dyn LegacyRest + Send + Sync>,
     shared: &Mutex<Shared>,
     commands: &Receiver<Cmd>,
     mut socket: Box<dyn LegacySocket>,
 ) {
+    let mut active = None;
+    let mut epoch = 0;
     loop {
         loop {
             match commands.try_recv() {
@@ -596,7 +769,10 @@ fn pump(
                     let _ = socket.send_typing();
                 }
                 Ok(Cmd::Kill) => socket.kill(),
-                Ok(Cmd::Reauthenticate(token)) => socket.reauthenticate(token),
+                Ok(Cmd::Reauthenticate(token, of)) => {
+                    socket.reauthenticate(token);
+                    epoch = of;
+                }
                 Ok(Cmd::Close) | Err(TryRecvError::Disconnected) => {
                     lock(shared).status = LinkStatus::Closed;
                     return;
@@ -604,11 +780,12 @@ fn pump(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        retry_reference(source, &rest, shared, &mut active);
         match socket.next(Duration::from_millis(50)) {
             Ok(Some(ev)) => {
                 let received = Instant::now();
                 lock(shared).stats.frames += 1;
-                handle(source, rest, shared, ev, received);
+                handle(source, rest.as_ref(), shared, epoch, ev, received);
             }
             Ok(None) => {}
             Err(e) => {
@@ -620,8 +797,9 @@ fn pump(
                 // A refused token: wait for a newer one (or the end).
                 loop {
                     match commands.recv() {
-                        Ok(Cmd::Reauthenticate(token)) => {
+                        Ok(Cmd::Reauthenticate(token, of)) => {
                             socket.reauthenticate(token);
+                            epoch = of;
                             lock(shared).status = LinkStatus::Reconnecting;
                             break;
                         }
@@ -827,6 +1005,7 @@ impl Transport for LegacyAdapter {
     fn unsubscribe(&self, sub: SubId) {
         let mut s = lock(&self.shared);
         s.subs.retain(|x| x.id != sub);
+        prune_refs(&mut s);
         let any_wave = s.subs.iter().any(|x| matches!(x.filter, Filter::Waves(_)));
         drop(s);
         if !any_wave {
