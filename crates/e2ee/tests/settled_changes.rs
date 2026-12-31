@@ -188,6 +188,101 @@ fn a_pruned_tail_delete_needs_no_later_traffic_to_erase_the_snapshot() {
     assert!(!records(&path, &s.keys, "alice").contains(SECRET));
 }
 
+/// An accepted edit and a later accepted delete of the same message, with
+/// the edit not read back yet: its text must not stay in the record.
+fn edit_then_delete(pruned: bool) {
+    const EDITED: &str = "synthetic-edited-text";
+    let mut s = scene();
+    s.a1.engine.edit(&s.g, &s.id, EDITED).unwrap();
+    if pruned {
+        // Every other device has read it; the service then drops it.
+        s.a2.engine.sync().unwrap();
+        s.b.engine.sync().unwrap();
+        s.w.ds
+            .state
+            .lock()
+            .unwrap()
+            .groups
+            .prune_nth_last(&s.g, LogItemType::Message, 0);
+    }
+    s.a1.engine.remove(&s.g, &s.id).unwrap();
+    let path = s.a1.path.clone();
+    drop(s.a1);
+    let r = records(&path, &s.keys, "alice");
+    assert!(!r.contains(SECRET), "original text kept");
+    assert!(!r.contains(EDITED), "edited text kept");
+    // The reopened device still agrees with the others.
+    s.a1 = s.w.device(&s.alice, "a1", &s.keys);
+    assert!(message(&s.a1.engine, &s.g, &s.id).deleted);
+    let id = s.id.clone();
+    agree(&mut s, &id);
+    assert!(message(&s.b.engine, &s.g, &id).deleted);
+    nothing_left(s);
+}
+
+#[test]
+fn control_a_delete_after_a_read_back_edit_leaves_no_text() {
+    edit_then_delete(false);
+}
+
+#[test]
+fn a_delete_after_a_pruned_unread_edit_leaves_no_text() {
+    edit_then_delete(true);
+}
+
+/// a1's edit waits offline while a2 deletes the message. a1 restarts, reads
+/// the delete, then sends its edit: that text must not stay in the record.
+#[test]
+fn an_edit_accepted_after_another_devices_delete_leaves_no_text() {
+    const EDITED: &str = "synthetic-edited-text";
+    let mut s = scene();
+    offline(&s.w, true);
+    s.a1.engine.edit(&s.g, &s.id, EDITED).unwrap();
+    offline(&s.w, false);
+    s.a2.engine.remove(&s.g, &s.id).unwrap();
+    let path = s.a1.path.clone();
+    drop(s.a1);
+    s.w.clock.advance(60_000);
+    s.a1 = s.w.device(&s.alice, "a1", &s.keys);
+    s.a1.engine.sync().unwrap();
+    assert!(message(&s.a1.engine, &s.g, &s.id).deleted);
+    drop(s.a1);
+    assert!(
+        !records(&path, &s.keys, "alice").contains(EDITED),
+        "edited text kept"
+    );
+    s.a1 = s.w.device(&s.alice, "a1", &s.keys);
+    let id = s.id.clone();
+    agree(&mut s, &id);
+    nothing_left(s);
+}
+
+/// Deleting one message leaves an unread edit of another one alone.
+#[test]
+fn control_a_delete_keeps_a_pruned_unread_edit_of_another_message() {
+    const EDITED: &str = "synthetic-edited-text";
+    let mut s = scene();
+    let other = s.a1.engine.send(&s.g, "other", &[], None).unwrap();
+    sync_all(&s.w, &mut [&mut s.a1, &mut s.a2, &mut s.b]);
+    s.a1.engine.edit(&s.g, &other, EDITED).unwrap();
+    s.a2.engine.sync().unwrap();
+    s.b.engine.sync().unwrap();
+    s.w.ds
+        .state
+        .lock()
+        .unwrap()
+        .groups
+        .prune_nth_last(&s.g, LogItemType::Message, 0);
+    s.a1.engine.remove(&s.g, &s.id).unwrap();
+    let path = s.a1.path.clone();
+    drop(s.a1);
+    assert!(records(&path, &s.keys, "alice").contains(EDITED));
+    s.a1 = s.w.device(&s.alice, "a1", &s.keys);
+    agree(&mut s, &other);
+    assert_eq!(message(&s.a1.engine, &s.g, &other).text, EDITED);
+    nothing_left(s);
+}
+
 /// a1's own next edit stays hidden on a1 too.
 #[test]
 fn a_pruned_own_edit_does_not_hide_the_next_own_edit() {

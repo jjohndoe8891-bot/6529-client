@@ -147,6 +147,7 @@ impl MockRelay {
             x.to.send(Tagged {
                 source: id.clone(),
                 sub: x.id,
+                session: 0,
                 signal: Signal::Resync {
                     sub: x.id,
                     reason: ResyncReason::Reconnected,
@@ -201,6 +202,7 @@ fn push(
                 .send(Tagged {
                     source: source.clone(),
                     sub: x.id,
+                    session: 0,
                     signal: gap,
                     received,
                 })
@@ -229,6 +231,7 @@ fn push(
         x.to.send(Tagged {
             source: source.clone(),
             sub: x.id,
+            session: 0,
             signal,
             received,
         })
@@ -319,6 +322,7 @@ impl Transport for MockRelay {
                         let _ = to.send(Tagged {
                             source: self.id.clone(),
                             sub: id,
+                            session: 0,
                             signal: Signal::Resync {
                                 sub: id,
                                 reason: ResyncReason::CursorTooOld,
@@ -343,6 +347,7 @@ impl Transport for MockRelay {
                 let _ = to.send(Tagged {
                     source: self.id.clone(),
                     sub: id,
+                    session: 0,
                     signal: Signal::Event {
                         event: Box::new(x.event.clone()),
                         receipts: x.receipts.clone(),

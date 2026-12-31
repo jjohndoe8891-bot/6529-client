@@ -366,6 +366,7 @@ fn emit(s: &mut Shared, source: &SourceId, sub: SubId, signal: Signal, received:
         let _ = x.to.send(Tagged {
             source: source.clone(),
             sub,
+            session: 0,
             signal,
             received,
         });
