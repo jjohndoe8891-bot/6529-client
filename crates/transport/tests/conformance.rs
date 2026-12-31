@@ -651,6 +651,7 @@ fn failed_updates_and_deletions_are_tried_again() {
 
 #[derive(Default)]
 struct Server {
+    fail_lookup: bool,
     drops: Vec<DropRecord>,
     serial: i64,
     sockets: Vec<Arc<Mutex<VecDeque<Inbound>>>>,
@@ -709,7 +710,10 @@ impl Api for FakeApi {
         unreachable!()
     }
     fn drop_by_id(&self, id: &str) -> Result<DropRecord, ApiError> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        if std::mem::take(&mut s.fail_lookup) {
+            return Err(ApiError::Network("offline".into()));
+        }
         s.drops
             .iter()
             .find(|d| d.id == id)
@@ -913,6 +917,86 @@ fn legacy_refuses_a_second_live_wave_and_routes_typing() {
         Err(TransportError::Unsupported(_))
     ));
     drop(rx);
+}
+
+/// Edits a stored drop on the server and pushes only a reference to it.
+/// `newer` drops above it are already in the store.
+fn edit_by_reference(newer: i64, fail: bool) {
+    let h = LegacyHarness::new();
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    let (d, top) = {
+        let mut s = h.api.0.lock().unwrap();
+        let d = s.create("original");
+        for _ in 0..newer {
+            s.create("newer");
+        }
+        store.merge(WAVE, &s.drops).unwrap();
+        (d, s.drops.last().unwrap().serial_no)
+    };
+    store.add_coverage(WAVE, 0, top).unwrap();
+    // More than one page below the top, only its ID leads to the drop.
+    let last_page = h
+        .api
+        .wave_drops(
+            WAVE,
+            ApiPage::Older {
+                serial: top + 1,
+                limit: 200,
+            },
+        )
+        .unwrap();
+    assert_eq!(last_page.iter().any(|x| x.id == d.id), newer < 200);
+
+    let mut m = DeliveryManager::new(
+        vec![h.adapters[0].clone() as Arc<dyn Transport>],
+        None,
+        client_transport::sink::StoreSink { store: &mut store },
+    );
+    m.follow(WAVE).unwrap();
+    let _ = m.poll(Duration::from_millis(200));
+    let text = |s: &client_core::store::Store| s.get(WAVE, &d.id).unwrap().unwrap().content;
+    assert_eq!(text(m.sink.store), "original");
+    {
+        let mut s = h.api.0.lock().unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+        json["parts"][0]["content"] = "edited".into();
+        json["updated_at"] = (now_ms() + 1).into();
+        s.drops[0] = DropRecord::from_api(WAVE, &json).unwrap();
+        s.fail_lookup = fail;
+        s.sockets[0].lock().unwrap().push_back(Inbound::DropRef {
+            wave_id: WAVE.into(),
+            drop_id: d.id.clone(),
+            serial_no: d.serial_no,
+            update_type: "DROP_UPDATE".into(),
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && text(m.sink.store) != "edited" {
+        let _ = m.poll(Duration::from_millis(50));
+    }
+    assert!(!h.api.0.lock().unwrap().fail_lookup);
+    assert_eq!(text(m.sink.store), "edited");
+    assert_eq!(m.sink.store.count(WAVE).unwrap(), 1 + newer);
+}
+
+#[test]
+fn an_edit_by_reference_updates_the_cached_drop() {
+    edit_by_reference(0, false);
+}
+
+#[test]
+fn an_edit_by_reference_survives_a_failed_lookup() {
+    edit_by_reference(0, true);
+}
+
+#[test]
+fn an_edit_of_an_older_drop_updates_the_cached_drop() {
+    edit_by_reference(250, false);
+}
+
+#[test]
+fn an_edit_of_an_older_drop_survives_a_failed_lookup() {
+    edit_by_reference(250, true);
 }
 
 #[test]
