@@ -50,13 +50,15 @@ When live sync reconnects, it also reads one page ending at the previous high se
 
 [`LiveSync`](../crates/core/src/live.rs) treats a pushed drop without `prev_serial_no` as the next one only after a complete catch-up. If a catch-up fails, a referenced drop cannot be fetched or a drop frame cannot be read, the next such drop runs a catch-up before the known range grows. A drop with `prev_serial_no` is stored first. It then tries again what failed earlier, if the wait is over. The wait grows from 1 to 30 seconds. A page that still has to be read again is also tried after a new drop without that field. Its wait is separate: reading new posts or a `RESYNC_REQUIRED` frame does not shorten it, and a page added in the meantime waits, too. A reconnect catches up at once and, if that works, reads the pages without waiting. Without a new event nothing is tried again.
 
+To recover edits that history after the cursor can miss, the 6529 adapter keeps up to 256 failed drop IDs in memory while it follows a Wave. It retries temporary lookup failures one at a time and doubles the delay from one second to a maximum of five minutes. It forgets an ID when every subscription that was open when the reference arrived has ended, or when it is given another account's token. A renewed token for the same account keeps the IDs. The result goes only to the subscriptions that were open when the reference arrived. One that opens later has its own history request, which can miss an edit of an older drop.
+
 ## Delivery from several sources
 
 Client currently has two [transport adapters](../crates/transport/src/ports.rs). The [6529 adapter](../crates/transport/src/legacy.rs) reads service records through REST and WebSocket. The [relay adapter](../crates/transport/src/relay.rs) exchanges signed events using the client-relay protocol (CRP) over WebSocket. Neither implements the [peer and mailbox protocols proposed for 6529](https://github.com/6529-Collections/6529-p2p/blob/main/docs/6529-integration.md).
 
 The [delivery manager](../crates/transport/src/manager.rs) keeps a cursor per source and Wave. It can resume a stream at that source's position. If a source reports a gap, requests a resync or cannot replay from the cursor, the manager turns to history. If a history request fails, the manager repeats it from the same place, after a delay that grows from 1 to 30 seconds. Newer posts that arrive in the meantime do not move that starting point. A cursor from one relay has no meaning at a different relay.
 
-If the store cannot save an item or a deletion, the manager keeps it in memory and tries again after a delay that grows from 1 to 30 seconds. A restart loses these waiting writes.
+If the store cannot save an item or a deletion, the manager keeps it in memory and tries again after a delay that grows from 1 to 30 seconds. An older revision of a drop neither replaces nor clears a newer one that is waiting. A restart loses these waiting writes.
 
 The manager recognizes a signed event by its ID and a service drop by its ID and revision. A receipt can link an event to the service drop it produced. Even when several relays agree on the contents of an event, Client checks the author’s signature and the grant for the signing device.
 

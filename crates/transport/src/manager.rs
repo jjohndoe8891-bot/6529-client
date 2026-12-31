@@ -19,7 +19,7 @@
 
 use crate::model::*;
 use crate::ports::{EventSink, RightsSource, Transport};
-use client_core::store::StoreError;
+use client_core::store::{StoreError, stale_revision};
 use client_events::verify::{Limits, SignedEvent, check_event};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -62,7 +62,8 @@ pub enum Delivery {
     },
     /// The store could not save an item or a deletion. It is kept in memory
     /// and written again; `New`, `Updated`, `Repaired` or `Removed` follows
-    /// once that works. Reported on the first failure only.
+    /// once that works. Reported on the first failure only. An older revision
+    /// of a drop is not kept beside a newer one.
     Unsaved {
         source: SourceId,
         error: String,
@@ -192,6 +193,17 @@ enum Unsaved {
         target: ItemRef,
         source: SourceId,
     },
+}
+
+/// Whether `new` makes a waiting write of `kept` pointless: the same item,
+/// and for a drop a revision that is not older by the store's rule.
+fn supersedes(new: &Envelope, kept: &Envelope) -> bool {
+    match (new, kept) {
+        (Envelope::Legacy(n), Envelope::Legacy(k)) => {
+            n.id.eq_ignore_ascii_case(&k.id) && !stale_revision(n.updated_at, k.updated_at)
+        }
+        _ => new.key() == kept.key(),
+    }
 }
 
 /// Delivery above N transports.
@@ -498,13 +510,20 @@ impl<S: EventSink> DeliveryManager<S> {
         }
         let (Unsaved::Item { source, .. } | Unsaved::Removal { source, .. }) = &w;
         let source = source.clone();
-        // One entry per item: the latest copy replaces an earlier one.
-        if let Unsaved::Item { item, .. } = &w {
-            let key = item.key();
+        // One entry per item: the latest copy replaces an earlier one, but
+        // an older revision of a drop gives way to a newer one.
+        let mut newer_waits = false;
+        if let Unsaved::Item { item: new, .. } = &w {
             self.unsaved
-                .retain(|u| !matches!(u, Unsaved::Item { item, .. } if item.key() == key));
+                .retain(|u| !matches!(u, Unsaved::Item { item, .. } if supersedes(new, item)));
+            newer_waits = self
+                .unsaved
+                .iter()
+                .any(|u| matches!(u, Unsaved::Item { item, .. } if supersedes(item, new)));
         }
-        self.unsaved.push(w);
+        if !newer_waits {
+            self.unsaved.push(w);
+        }
         Delivery::Unsaved {
             source,
             error: e.to_string(),
@@ -626,11 +645,11 @@ impl<S: EventSink> DeliveryManager<S> {
                 return Some(self.keep(w, &err));
             }
         }
-        // The latest observation supersedes any failed write for this key,
-        // even when the stored copy already matches it.
-        self.unsaved.retain(
-            |u| !matches!(u, Unsaved::Item { item, .. } if item.key().as_ref() == Some(&key)),
-        );
+        // The latest observation supersedes any failed write of this item,
+        // even when the stored copy already matches it. A newer revision of
+        // the drop keeps waiting.
+        self.unsaved
+            .retain(|u| !matches!(u, Unsaved::Item { item, .. } if supersedes(&e, item)));
         match known {
             Some(k) => {
                 let seen = self.seen.entry(k.clone()).or_default();

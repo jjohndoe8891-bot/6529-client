@@ -33,6 +33,13 @@ impl From<rusqlite::Error> for StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// The stale revision rule (web `lib/chat-store/revision.ts`), on two copies'
+/// `updated_at`: whether `new` is older than `held`. Equal revisions are not
+/// stale, and an unedited copy is older than an edited one.
+pub fn stale_revision(new: Option<i64>, held: Option<i64>) -> bool {
+    held.is_some_and(|held| new.is_none_or(|new| new < held))
+}
+
 /// What a merge did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MergeStats {
@@ -189,10 +196,7 @@ impl Store {
                 let stored: Option<Option<i64>> = existing
                     .query_row(params![wave_id, d.id], |r| r.get(0))
                     .optional()?;
-                // Stale revision rule (web lib/chat-store/revision.ts).
-                if let Some(Some(stored_at)) = stored
-                    && d.updated_at.is_none_or(|u| u < stored_at)
-                {
+                if stored.is_some_and(|held| stale_revision(d.updated_at, held)) {
                     stats.stale += 1;
                     continue;
                 }
