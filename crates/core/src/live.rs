@@ -85,12 +85,14 @@ impl<'a> LiveSync<'a> {
     pub fn resync(&mut self, store: &mut Store) -> Result<Effect, SyncError> {
         self.behind = true;
         let previous = store.coverage(&self.wave)?.last().map(|r| r.1);
+        // Refresh first. The catch-up moves the coverage this page starts from.
+        let mut refreshed = 0;
+        if let Some(top) = previous {
+            refreshed = self.syncer.refresh_recent(store, &self.wave, top)?;
+        }
         let mut r = self.syncer.catch_up(store, &self.wave)?;
         let g = self.syncer.repair_gaps(store, &self.wave)?;
-        r.inserted += g.inserted;
-        if let Some(top) = previous {
-            r.inserted += self.syncer.refresh_recent(store, &self.wave, top)?;
-        }
+        r.inserted += g.inserted + refreshed;
         self.behind = false;
         self.stats.resyncs += 1;
         Ok(Effect::Resynced {
@@ -122,8 +124,7 @@ impl<'a> LiveSync<'a> {
             return Ok(stored);
         };
         let prev = match prev {
-            Some(p) => p,
-            None if d.serial_no > top && self.behind => {
+            _ if d.serial_no > top && self.behind => {
                 // Something below it may be missing: keep the drop, and let
                 // the catch-up extend the known range.
                 store.merge(&self.wave, std::slice::from_ref(d))?;
@@ -131,6 +132,7 @@ impl<'a> LiveSync<'a> {
                 self.resync(store)?;
                 return Ok(stored);
             }
+            Some(p) => p,
             // No prev_serial_no: contiguous while the socket stayed up.
             None if d.serial_no > top => Some(top),
             None => {
@@ -249,6 +251,105 @@ mod tests {
             Effect::Stored { new: false, .. }
         ));
         assert_eq!(store.count("w").unwrap(), 45);
+    }
+
+    fn refresh_after_burst(fail: bool) {
+        let api = FakeApi::default();
+        api.add("w", 10);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(100_000);
+        }
+        api.add("w", 205);
+        *api.fail_refresh.lock().unwrap() = fail;
+        assert_eq!(
+            live.handle(&mut store, &Inbound::Reconnected).is_err(),
+            fail
+        );
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        assert_eq!(store.get("w", "w-1").unwrap().unwrap().content, "edited");
+    }
+
+    #[test]
+    fn refresh_after_a_burst() {
+        refresh_after_burst(false);
+    }
+
+    #[test]
+    fn refresh_after_a_burst_and_a_failed_refresh() {
+        refresh_after_burst(true);
+    }
+
+    /// The refresh fails once. A later reconnect must still bring the edit in,
+    /// with the same `LiveSync` or after a restart.
+    fn edit_after_a_failed_refresh(restart: bool) {
+        let api = FakeApi::default();
+        api.add("w", 10);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(100_000);
+        }
+        api.add("w", 205);
+        *api.fail_refresh.lock().unwrap() = true;
+        live.handle(&mut store, &Inbound::Reconnected).unwrap_err();
+        if restart {
+            live = LiveSync::new(&api, "w");
+        }
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        assert_eq!(store.count("w").unwrap(), 215);
+        assert_eq!(store.coverage("w").unwrap().len(), 1);
+        assert_eq!(store.get("w", "w-1").unwrap().unwrap().content, "edited");
+    }
+
+    #[test]
+    fn an_edit_survives_a_failed_refresh() {
+        edit_after_a_failed_refresh(false);
+    }
+
+    #[test]
+    fn an_edit_survives_a_failed_refresh_and_a_restart() {
+        edit_after_a_failed_refresh(true);
+    }
+
+    /// After the failed refresh a pushed drop names its predecessor, so the
+    /// known range grows without a catch-up.
+    #[test]
+    fn an_edit_survives_a_failed_refresh_and_a_drop_with_prev() {
+        let api = FakeApi::default();
+        api.add("w", 10);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(100_000);
+        }
+        api.add("w", 205);
+        *api.fail_refresh.lock().unwrap() = true;
+        live.handle(&mut store, &Inbound::Reconnected).unwrap_err();
+        api.add("w", 1);
+        let d = api.drops.lock().unwrap().last().unwrap().clone();
+        live.handle(
+            &mut store,
+            &Inbound::Drop {
+                wave_id: "w".into(),
+                prev_serial: Some(Some(d.serial_no - 1)),
+                drop: Box::new(d),
+            },
+        )
+        .unwrap();
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        assert_eq!(store.count("w").unwrap(), 216);
+        assert_eq!(store.get("w", "w-1").unwrap().unwrap().content, "edited");
     }
 
     #[test]
