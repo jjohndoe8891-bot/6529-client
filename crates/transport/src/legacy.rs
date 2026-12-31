@@ -148,12 +148,29 @@ struct SubEntry {
     to: Sender<Tagged>,
 }
 
+/// Failed lookups kept for a retry. Beyond it only the resync runs, which
+/// finds new posts but not edits.
+const MAX_PENDING: usize = 256;
+/// The longest pause between two retries of one lookup.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+/// A drop whose lookup failed, by ID in [`Shared`].
+struct PendingRef {
+    wave: String,
+    due: Instant,
+    delay: Duration,
+    generation: u64,
+}
+
 struct Shared {
     status: LinkStatus,
     next_sub: SubId,
     subs: Vec<SubEntry>,
     /// Highest serial delivered (or resumed from), per lowercase wave id.
     hwm: HashMap<String, i64>,
+    /// Lookups to try again. A resync starts after the cursor and misses
+    /// edits of drops already stored.
+    pending_refs: HashMap<String, PendingRef>,
     drop_next: usize,
     fail_publishes: usize,
     stats: LegacyStats,
@@ -231,6 +248,7 @@ impl LegacyAdapter {
             next_sub: 1,
             subs: Vec::new(),
             hwm: HashMap::new(),
+            pending_refs: HashMap::new(),
             drop_next: 0,
             fail_publishes: 0,
             stats: LegacyStats::default(),
@@ -239,7 +257,7 @@ impl LegacyAdapter {
         let (tx, rx) = mpsc::channel();
         let pump = {
             let (id, rest, shared) = (id.clone(), rest.clone(), shared.clone());
-            std::thread::spawn(move || pump(&id, rest.as_ref(), &shared, &rx, socket))
+            std::thread::spawn(move || pump(&id, rest, &shared, &rx, socket))
         };
         LegacyAdapter {
             id,
@@ -360,6 +378,7 @@ fn emit(
                 })
                 .is_ok()
     });
+    prune_refs(shared);
 }
 
 fn emit_all(
@@ -380,6 +399,19 @@ fn emit_all(
                 })
                 .is_ok()
     });
+    prune_refs(shared);
+}
+
+/// Forgets the retries once no Wave is followed. A failed send can remove
+/// the last subscription too.
+fn prune_refs(shared: &mut Shared) {
+    if !shared
+        .subs
+        .iter()
+        .any(|x| matches!(x.filter, Filter::Waves(_)))
+    {
+        shared.pending_refs.clear();
+    }
 }
 
 fn deliver_drop(
@@ -390,6 +422,7 @@ fn deliver_drop(
     prev: Option<Option<i64>>,
     frame: LegacyFrameKind,
 ) {
+    shared.pending_refs.remove(&drop.id);
     let wave = drop.wave_id.to_ascii_lowercase();
     let have = shared.hwm.get(&wave).copied();
     if let (Some(Some(p)), Some(h)) = (prev, have)
@@ -460,9 +493,26 @@ fn handle(
             let fetched = rest.drop_by_id(&drop_id);
             let mut s = lock(shared);
             s.stats.refs_fetched += 1;
+            s.pending_refs.remove(&drop_id);
             match fetched {
                 Ok(d) => deliver_drop(&mut s, source, received, d, None, LegacyFrameKind::Ref),
-                Err(_) => {
+                Err(e) => {
+                    if e.retryable()
+                        && s.pending_refs.len() < MAX_PENDING
+                        && s.subs.iter().any(|x| x.filter.has_wave(&wave_id))
+                    {
+                        let delay = Duration::from_secs(1);
+                        let generation = s.stats.refs_fetched;
+                        s.pending_refs.insert(
+                            drop_id,
+                            PendingRef {
+                                wave: wave_id.clone(),
+                                due: Instant::now() + delay,
+                                delay,
+                                generation,
+                            },
+                        );
+                    }
                     s.stats.resyncs += 1;
                     emit_all(
                         &mut s,
@@ -478,6 +528,7 @@ fn handle(
             }
         }
         Inbound::Deleted { wave_id, drop_id } => {
+            s.pending_refs.remove(&drop_id);
             let w = wave_id.clone();
             emit(
                 &mut s,
@@ -579,13 +630,87 @@ fn handle(
     }
 }
 
+/// The one lookup being retried, on its own thread so that a slow answer
+/// does not hold up the socket. Only the pump applies the result, and only
+/// if the entry has not changed since.
+struct Retry {
+    id: String,
+    generation: u64,
+    result: JoinHandle<Result<DropRecord, ApiError>>,
+}
+
+fn retry_reference(
+    source: &SourceId,
+    rest: &Arc<dyn LegacyRest + Send + Sync>,
+    shared: &Mutex<Shared>,
+    active: &mut Option<Retry>,
+) {
+    if active.as_ref().is_some_and(|job| !job.result.is_finished()) {
+        return;
+    }
+    let done = active
+        .take()
+        .map(|job| (job.id, job.generation, job.result.join()));
+    let mut s = lock(shared);
+    if let Some((id, generation, result)) = done {
+        s.stats.refs_fetched += 1;
+        if s.pending_refs
+            .get(&id)
+            .is_some_and(|p| p.generation == generation)
+            && let Some(mut pending) = s.pending_refs.remove(&id)
+        {
+            match result {
+                Ok(Ok(d)) if d.id == id && d.wave_id.eq_ignore_ascii_case(&pending.wave) => {
+                    deliver_drop(
+                        &mut s,
+                        source,
+                        Instant::now(),
+                        d,
+                        None,
+                        LegacyFrameKind::Ref,
+                    );
+                }
+                Ok(Err(e)) if e.retryable() => {
+                    pending.delay = (pending.delay * 2).min(MAX_RETRY_DELAY);
+                    pending.due = Instant::now() + pending.delay;
+                    s.pending_refs.insert(id, pending);
+                }
+                _ => {}
+            }
+        }
+    }
+    let now = Instant::now();
+    if let Some((id, p)) = s
+        .pending_refs
+        .iter()
+        .filter(|(_, p)| p.due <= now)
+        .min_by_key(|(_, p)| p.due)
+    {
+        let id = id.clone();
+        let generation = p.generation;
+        drop(s);
+        let lookup = id.clone();
+        let rest = rest.clone();
+        if let Ok(result) = std::thread::Builder::new().spawn(move || rest.drop_by_id(&lookup)) {
+            *active = Some(Retry {
+                id,
+                generation,
+                result,
+            });
+        } else {
+            lock(shared).pending_refs.remove(&id);
+        }
+    }
+}
+
 fn pump(
     source: &SourceId,
-    rest: &dyn LegacyRest,
+    rest: Arc<dyn LegacyRest + Send + Sync>,
     shared: &Mutex<Shared>,
     commands: &Receiver<Cmd>,
     mut socket: Box<dyn LegacySocket>,
 ) {
+    let mut active = None;
     loop {
         loop {
             match commands.try_recv() {
@@ -604,11 +729,12 @@ fn pump(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        retry_reference(source, &rest, shared, &mut active);
         match socket.next(Duration::from_millis(50)) {
             Ok(Some(ev)) => {
                 let received = Instant::now();
                 lock(shared).stats.frames += 1;
-                handle(source, rest, shared, ev, received);
+                handle(source, rest.as_ref(), shared, ev, received);
             }
             Ok(None) => {}
             Err(e) => {
@@ -828,6 +954,9 @@ impl Transport for LegacyAdapter {
         let mut s = lock(&self.shared);
         s.subs.retain(|x| x.id != sub);
         let any_wave = s.subs.iter().any(|x| matches!(x.filter, Filter::Waves(_)));
+        if !any_wave {
+            s.pending_refs.clear();
+        }
         drop(s);
         if !any_wave {
             self.command(Cmd::Subscribe(None));
