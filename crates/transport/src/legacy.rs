@@ -154,6 +154,9 @@ struct Shared {
     subs: Vec<SubEntry>,
     /// Highest serial delivered (or resumed from), per lowercase wave id.
     hwm: HashMap<String, i64>,
+    // History after the cursor misses edits of drops already stored.
+    // Drop id -> (wave, next attempt, delay).
+    pending_refs: HashMap<String, (String, Instant, Duration)>,
     drop_next: usize,
     fail_publishes: usize,
     stats: LegacyStats,
@@ -231,6 +234,7 @@ impl LegacyAdapter {
             next_sub: 1,
             subs: Vec::new(),
             hwm: HashMap::new(),
+            pending_refs: HashMap::new(),
             drop_next: 0,
             fail_publishes: 0,
             stats: LegacyStats::default(),
@@ -390,6 +394,7 @@ fn deliver_drop(
     prev: Option<Option<i64>>,
     frame: LegacyFrameKind,
 ) {
+    shared.pending_refs.remove(&drop.id);
     let wave = drop.wave_id.to_ascii_lowercase();
     let have = shared.hwm.get(&wave).copied();
     if let (Some(Some(p)), Some(h)) = (prev, have)
@@ -462,7 +467,12 @@ fn handle(
             s.stats.refs_fetched += 1;
             match fetched {
                 Ok(d) => deliver_drop(&mut s, source, received, d, None, LegacyFrameKind::Ref),
-                Err(_) => {
+                Err(e) => {
+                    if e.retryable() && s.subs.iter().any(|x| x.filter.has_wave(&wave_id)) {
+                        let delay = Duration::from_secs(1);
+                        s.pending_refs
+                            .insert(drop_id, (wave_id.clone(), Instant::now() + delay, delay));
+                    }
                     s.stats.resyncs += 1;
                     emit_all(
                         &mut s,
@@ -478,6 +488,7 @@ fn handle(
             }
         }
         Inbound::Deleted { wave_id, drop_id } => {
+            s.pending_refs.remove(&drop_id);
             let w = wave_id.clone();
             emit(
                 &mut s,
@@ -579,6 +590,33 @@ fn handle(
     }
 }
 
+fn retry_reference(source: &SourceId, rest: &dyn LegacyRest, shared: &Mutex<Shared>) {
+    let now = Instant::now();
+    let due = lock(shared)
+        .pending_refs
+        .iter()
+        .find(|(_, (_, at, _))| *at <= now)
+        .map(|(id, _)| id.clone());
+    let Some(id) = due else { return };
+    let fetched = rest.drop_by_id(&id);
+    let mut s = lock(shared);
+    s.stats.refs_fetched += 1;
+    let Some((wave, _, delay)) = s.pending_refs.remove(&id) else {
+        return;
+    };
+    match fetched {
+        Ok(d) if d.id == id && d.wave_id == wave => {
+            deliver_drop(&mut s, source, now, d, None, LegacyFrameKind::Ref);
+        }
+        Err(e) if e.retryable() => {
+            let delay = (delay * 2).min(Duration::from_secs(30));
+            s.pending_refs
+                .insert(id, (wave, Instant::now() + delay, delay));
+        }
+        _ => {}
+    }
+}
+
 fn pump(
     source: &SourceId,
     rest: &dyn LegacyRest,
@@ -604,6 +642,7 @@ fn pump(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        retry_reference(source, rest, shared);
         match socket.next(Duration::from_millis(50)) {
             Ok(Some(ev)) => {
                 let received = Instant::now();
@@ -828,6 +867,9 @@ impl Transport for LegacyAdapter {
         let mut s = lock(&self.shared);
         s.subs.retain(|x| x.id != sub);
         let any_wave = s.subs.iter().any(|x| matches!(x.filter, Filter::Waves(_)));
+        if !any_wave {
+            s.pending_refs.clear();
+        }
         drop(s);
         if !any_wave {
             self.command(Cmd::Subscribe(None));

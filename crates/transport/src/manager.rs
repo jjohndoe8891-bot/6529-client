@@ -768,7 +768,26 @@ impl<S: EventSink> DeliveryManager<S> {
             (None, Some(p)) => Keyset::After(p),
             (None, None) => Keyset::Latest,
         };
-        let (out, failed) = self.pull(i, wave, page, None);
+        let mut out = Vec::new();
+        // Edits do not advance the serial. Read the page that ends at the
+        // resume point again before the catch-up moves past it.
+        if let Keyset::After(Position::Serial(top)) = page
+            && !self.sources[i].caps().replay
+        {
+            let recent = Keyset::Before(Position::Serial(top.saturating_add(1)));
+            let (got, failed) = self.pull(i, wave, recent, None);
+            out.extend(
+                got.into_iter()
+                    .filter(|d| !matches!(d, Delivery::Duplicate { .. })),
+            );
+            if let Some((_, e)) = failed {
+                let attempts = self.owed.remove(&slot).map_or(0, |o| o.attempts);
+                self.owe(slot, page, attempts, &e);
+                return (out, Some(e));
+            }
+        }
+        let (got, failed) = self.pull(i, wave, page, None);
+        out.extend(got);
         match failed {
             Some((page, e)) => {
                 // This run began at the owed page, so the new one replaces it.

@@ -651,6 +651,9 @@ fn failed_updates_and_deletions_are_tried_again() {
 
 #[derive(Default)]
 struct Server {
+    /// The next request for older drops, or by id, fails once.
+    fail_older: bool,
+    fail_lookup: bool,
     drops: Vec<DropRecord>,
     serial: i64,
     sockets: Vec<Arc<Mutex<VecDeque<Inbound>>>>,
@@ -681,7 +684,10 @@ struct FakeApi(Arc<Mutex<Server>>);
 
 impl Api for FakeApi {
     fn wave_drops(&self, _: &str, page: ApiPage) -> Result<Vec<DropRecord>, ApiError> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        if matches!(page, ApiPage::Older { .. }) && std::mem::take(&mut s.fail_older) {
+            return Err(ApiError::Network("offline".into()));
+        }
         let mut v: Vec<DropRecord> = match page {
             ApiPage::Newest { limit } => {
                 s.drops.iter().rev().take(limit as usize).cloned().collect()
@@ -709,7 +715,10 @@ impl Api for FakeApi {
         unreachable!()
     }
     fn drop_by_id(&self, id: &str) -> Result<DropRecord, ApiError> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        if std::mem::take(&mut s.fail_lookup) {
+            return Err(ApiError::Network("offline".into()));
+        }
         s.drops
             .iter()
             .find(|d| d.id == id)
@@ -942,4 +951,133 @@ fn a_failed_reference_fetch_is_caught_up() {
         let _ = m.poll(Duration::from_millis(50));
     }
     assert_eq!(m.sink.legacy_count(WAVE), 1);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    /// The edit arrives as a frame.
+    Frame,
+    /// No frame: the socket was down and comes back.
+    Reconnect,
+    /// No frame: a new manager opens the same store.
+    Restart,
+    /// A reference arrives, and the lookup by id fails once.
+    FailedLookup,
+}
+
+fn manager_on<'a>(
+    h: &LegacyHarness,
+    store: &'a mut client_core::store::Store,
+) -> DeliveryManager<client_transport::sink::StoreSink<'a>> {
+    let mut m = DeliveryManager::new(
+        vec![h.adapters[0].clone() as Arc<dyn Transport>],
+        None,
+        client_transport::sink::StoreSink { store },
+    );
+    let _ = m.follow(WAVE);
+    m
+}
+
+/// Stores one drop, edits it on the server, adds `later` drops without
+/// frames and expects the edited text in the SQLite store.
+fn an_edit_arrives(after: After, later: i64, fail_older: bool) {
+    let h = LegacyHarness::new();
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    let d = h.api.0.lock().unwrap().create("original");
+    {
+        let mut m = manager_on(&h, &mut store);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && m.sink.store.count(WAVE).unwrap() == 0 {
+            let _ = m.poll(Duration::from_millis(50));
+        }
+        assert_eq!(m.sink.store.count(WAVE).unwrap(), 1);
+        let mut s = h.api.0.lock().unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+        json["parts"][0]["content"] = "edited".into();
+        json["updated_at"] = (now_ms() + 1).into();
+        let edited = DropRecord::from_api(WAVE, &json).unwrap();
+        s.drops[0] = edited.clone();
+        let sockets = std::mem::take(&mut s.sockets);
+        for _ in 0..later {
+            s.create("later");
+        }
+        s.sockets = sockets;
+        s.fail_older = fail_older;
+        s.fail_lookup = after == After::FailedLookup;
+        let mut inbox = s.sockets[0].lock().unwrap();
+        match after {
+            After::Frame => inbox.push_back(Inbound::Drop {
+                wave_id: WAVE.into(),
+                drop: Box::new(edited),
+                prev_serial: None,
+            }),
+            After::Reconnect => inbox.push_back(Inbound::Reconnected),
+            After::FailedLookup => inbox.push_back(Inbound::DropRef {
+                wave_id: WAVE.into(),
+                drop_id: d.id.clone(),
+                serial_no: d.serial_no,
+                update_type: "DROP_UPDATE".into(),
+            }),
+            After::Restart => {}
+        }
+        drop(inbox);
+        drop(s);
+        if after != After::Restart {
+            wait_for_edit(&mut m, &d.id);
+        }
+    }
+    if after == After::Restart {
+        wait_for_edit(&mut manager_on(&h, &mut store), &d.id);
+    }
+    let text = store.get(WAVE, &d.id).unwrap().unwrap().content;
+    assert_eq!(text, "edited");
+    if after != After::Frame {
+        assert_eq!(store.count(WAVE).unwrap(), 1 + later);
+    }
+}
+
+fn wait_for_edit(m: &mut DeliveryManager<client_transport::sink::StoreSink<'_>>, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline
+        && m.sink.store.get(WAVE, id).unwrap().unwrap().content != "edited"
+    {
+        let _ = m.poll(Duration::from_millis(50));
+    }
+    // The posts after it may still be on their way.
+    let _ = m.poll(Duration::from_millis(200));
+}
+
+#[test]
+fn an_edit_in_a_frame_arrives() {
+    an_edit_arrives(After::Frame, 0, false);
+}
+
+#[test]
+fn an_edit_made_while_disconnected_arrives() {
+    an_edit_arrives(After::Reconnect, 0, false);
+}
+
+#[test]
+fn an_edit_made_while_disconnected_arrives_after_a_burst() {
+    an_edit_arrives(After::Reconnect, 205, false);
+}
+
+#[test]
+fn an_edit_made_while_disconnected_survives_a_failed_request() {
+    an_edit_arrives(After::Reconnect, 205, true);
+}
+
+#[test]
+fn an_edit_made_while_closed_arrives() {
+    an_edit_arrives(After::Restart, 205, false);
+}
+
+#[test]
+fn an_edit_by_reference_survives_a_failed_lookup() {
+    an_edit_arrives(After::FailedLookup, 0, false);
+}
+
+#[test]
+fn an_edit_by_reference_of_an_older_drop_survives_a_failed_lookup() {
+    an_edit_arrives(After::FailedLookup, 250, false);
 }
