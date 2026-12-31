@@ -251,6 +251,38 @@ mod tests {
         assert_eq!(store.count("w").unwrap(), 45);
     }
 
+    fn refresh_after_burst(fail: bool) {
+        let api = FakeApi::default();
+        api.add("w", 10);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(100_000);
+        }
+        api.add("w", 205);
+        *api.fail_refresh.lock().unwrap() = fail;
+        assert_eq!(
+            live.handle(&mut store, &Inbound::Reconnected).is_err(),
+            fail
+        );
+        assert_eq!(store.count("w").unwrap(), 215);
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        assert_eq!(store.get("w", "w-1").unwrap().unwrap().content, "edited");
+    }
+
+    #[test]
+    fn refresh_after_a_burst() {
+        refresh_after_burst(false);
+    }
+
+    #[test]
+    fn refresh_after_a_burst_and_a_failed_refresh() {
+        refresh_after_burst(true);
+    }
+
     #[test]
     fn reconnect_refreshes_recent_edits_and_checks_missing_drops_by_id() {
         let api = FakeApi::default();
