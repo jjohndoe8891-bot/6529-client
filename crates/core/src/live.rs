@@ -730,4 +730,61 @@ mod tests {
         live.resync(&mut store).unwrap();
         assert!(store.holds_serial("w", missed).unwrap());
     }
+
+    /// Ten drops stored, the first edited while offline, 205 new ones. The
+    /// older page fails on every try, then works again.
+    fn cross_check(error: fn() -> ApiError, prev: bool, restart: bool) -> (bool, usize, usize, bool) {
+        let api = FakeApi::default();
+        api.add("w", 10);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut live = LiveSync::new(&api, "w");
+        live.resync(&mut store).unwrap();
+        let id = {
+            let mut drops = api.drops.lock().unwrap();
+            drops[0].content = "edited".into();
+            drops[0].updated_at = Some(1_000_000);
+            drops[0].id.clone()
+        };
+        api.add("w", 205);
+        *api.fail_older.lock().unwrap() = Some((None, error));
+        let _ = live.handle(&mut store, &Inbound::Reconnected);
+        let new_arrived = store.count("w").unwrap() == 215;
+        let mut push_errors = 0;
+        for _ in 0..5 {
+            let last = api.drops.lock().unwrap().last().unwrap().serial_no;
+            let serial = api.add("w", 1)[0];
+            let mut ev = frame(&api, "w", serial);
+            if let Inbound::Drop { prev_serial, .. } = &mut ev {
+                *prev_serial = prev.then_some(Some(last));
+            }
+            push_errors += usize::from(live.handle(&mut store, &ev).is_err());
+        }
+        let missing = 220 - store.count("w").unwrap() as usize;
+        *api.fail_older.lock().unwrap() = None;
+        if restart {
+            live = LiveSync::new(&api, "w");
+        }
+        live.handle(&mut store, &Inbound::Reconnected).unwrap();
+        let edited = store.get("w", &id).unwrap().unwrap().content == "edited";
+        (new_arrived, push_errors, missing, edited)
+    }
+
+    #[test]
+    fn cross_check_grid() {
+        let kinds: [(&str, fn() -> ApiError); 2] = [
+            ("network", || ApiError::Network("offline".into())),
+            ("http500", || ApiError::Http { status: 500, body: String::new() }),
+        ];
+        let mut bad = 0;
+        for (name, error) in kinds {
+            for prev in [true, false] {
+                for restart in [false, true] {
+                    let r = cross_check(error, prev, restart);
+                    println!("GRID {name} prev={prev} restart={restart}: new_arrived={} push_errors={} missing={} edit_arrives={}", r.0, r.1, r.2, r.3);
+                    bad += usize::from(r != (true, 0, 0, true));
+                }
+            }
+        }
+        assert_eq!(bad, 0);
+    }
 }
