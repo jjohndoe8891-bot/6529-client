@@ -56,6 +56,8 @@ To recover edits that history after the cursor can miss, the 6529 adapter keeps 
 
 Client currently has two [transport adapters](../crates/transport/src/ports.rs). The [6529 adapter](../crates/transport/src/legacy.rs) reads service records through REST and WebSocket. The [relay adapter](../crates/transport/src/relay.rs) exchanges signed events using the client-relay protocol (CRP) over WebSocket. Neither implements the [peer and mailbox protocols proposed for 6529](https://github.com/6529-Collections/6529-p2p/blob/main/docs/6529-integration.md).
 
+When the 6529 adapter is given another account's token, the delivery manager discards the events that are still waiting from the previous account. Switching back before they are read keeps them. Items the manager could not save yet, its cursors and its store are not separated by account. A host that needs that separation uses one manager and store per account.
+
 The [delivery manager](../crates/transport/src/manager.rs) keeps a cursor per source and Wave. It can resume a stream at that source's position. If a source reports a gap, requests a resync or cannot replay from the cursor, the manager turns to history. If a history request fails, the manager repeats it from the same place, after a delay that grows from 1 to 30 seconds. Newer posts that arrive in the meantime do not move that starting point. A cursor from one relay has no meaning at a different relay.
 
 If the store cannot save an item or a deletion, the manager keeps it in memory and tries again after a delay that grows from 1 to 30 seconds. An older revision of a drop neither replaces nor clears a newer one that is waiting. A restart loses these waiting writes.

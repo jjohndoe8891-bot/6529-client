@@ -27,6 +27,12 @@ pub trait Transport: Send + Sync {
     fn posting_account(&self) -> Option<String> {
         None
     }
+    /// Changes when the source changes accounts, and returns to its value
+    /// with the account. A [`Tagged`] signal with another session was read
+    /// for another account: discard it.
+    fn session(&self) -> u64 {
+        0
+    }
     /// A session-backed source must bind its write to the queued account.
     fn publish_for(
         &self,

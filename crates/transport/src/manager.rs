@@ -713,6 +713,10 @@ impl<S: EventSink> DeliveryManager<S> {
         let Some(i) = self.index(&t.source) else {
             return Vec::new();
         };
+        if t.session != self.sources[i].session() {
+            // Read for another account.
+            return Vec::new();
+        }
         match t.signal {
             Signal::LegacyDrop { drop, .. } => self
                 .store(Envelope::Legacy(drop), &t.source, Some(t.received))

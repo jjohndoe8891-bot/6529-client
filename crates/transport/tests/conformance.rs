@@ -1621,6 +1621,58 @@ fn a_first_lookup_ends_with_the_account() {
     }
 }
 
+/// A deletion is being read when the host hands over a token. Returns
+/// whether it still arrives; the frame after it always does.
+fn frame_in_progress_arrives(h: &LegacyHarness, next: &str) -> bool {
+    let wait = Duration::from_secs(10);
+    let a = &h.adapters[0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    h.api.0.lock().unwrap().held_frame = Some((started_tx, release_rx));
+    let push = |id: &str| {
+        let s = h.api.0.lock().unwrap();
+        s.sockets[0].lock().unwrap().push_back(Inbound::Deleted {
+            wave_id: WAVE.into(),
+            drop_id: id.into(),
+        });
+    };
+    push("first");
+    started.recv_timeout(wait).unwrap();
+    a.reauthenticate(token(next, 2));
+    release.send(()).unwrap();
+    push("second");
+    let mut first = false;
+    loop {
+        match rx.recv_timeout(wait).unwrap().signal {
+            Signal::Deleted { target, .. } if target == ItemRef::LegacyDrop("first".into()) => {
+                first = true;
+            }
+            Signal::Deleted { .. } => return first,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_frame_in_progress_ends_with_the_account() {
+    assert!(!frame_in_progress_arrives(&LegacyHarness::new(), "bob"));
+}
+
+#[test]
+fn a_frame_in_progress_survives_a_token_rotation() {
+    assert!(frame_in_progress_arrives(&LegacyHarness::new(), "Alice"));
+}
+
+/// Without a known account there is no switch to detect, and no new
+/// connection whose resync would bring the frame back.
+#[test]
+fn a_frame_in_progress_survives_the_first_known_account() {
+    let h = LegacyHarness::signed_in(None);
+    assert!(frame_in_progress_arrives(&h, "alice"));
+}
+
 /// B follows the Wave while a lookup for A is running. Its answer, or the
 /// resync after a failure, is for A only. The next new drop reaches both.
 fn joined_during_a_lookup(retry: bool, fails: bool, a_gone: bool) {
