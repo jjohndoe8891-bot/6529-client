@@ -50,6 +50,8 @@ When live sync reconnects, it also reads one page ending at the previous high se
 
 [`LiveSync`](../crates/core/src/live.rs) treats a pushed drop without `prev_serial_no` as the next one only after a complete catch-up. If a catch-up or a fetch fails, or a drop frame cannot be read, the next such drop runs a catch-up before the known range grows. A drop with `prev_serial_no` is stored first and then tries again what failed earlier, with a delay of 1 to 30 seconds between tries.
 
+To recover edits that history after the cursor can miss, the 6529 adapter keeps up to 256 failed drop IDs in memory while it follows a Wave. It retries temporary lookup failures one at a time and doubles the delay from one second to a maximum of five minutes.
+
 ## Delivery from several sources
 
 Client currently has two [transport adapters](../crates/transport/src/ports.rs). The [6529 adapter](../crates/transport/src/legacy.rs) reads service records through REST and WebSocket. The [relay adapter](../crates/transport/src/relay.rs) exchanges signed events using the client-relay protocol (CRP) over WebSocket. Neither implements the [peer and mailbox protocols proposed for 6529](https://github.com/6529-Collections/6529-p2p/blob/main/docs/6529-integration.md).

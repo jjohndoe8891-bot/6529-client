@@ -651,6 +651,13 @@ fn failed_updates_and_deletions_are_tried_again() {
 
 #[derive(Default)]
 struct Server {
+    /// The next lookup by ID fails.
+    fail_lookup: bool,
+    /// Every lookup by ID is announced here and fails after this delay.
+    broken_lookups: Option<(Duration, std::sync::mpsc::Sender<String>)>,
+    /// The next successful lookup reads its copy, reports that it runs and
+    /// answers only once it is released.
+    held_lookup: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     drops: Vec<DropRecord>,
     serial: i64,
     sockets: Vec<Arc<Mutex<VecDeque<Inbound>>>>,
@@ -709,7 +716,23 @@ impl Api for FakeApi {
         unreachable!()
     }
     fn drop_by_id(&self, id: &str) -> Result<DropRecord, ApiError> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        if let Some((delay, started)) = s.broken_lookups.clone() {
+            drop(s);
+            let _ = started.send(id.to_owned());
+            std::thread::sleep(delay);
+            return Err(ApiError::Network("offline".into()));
+        }
+        if std::mem::take(&mut s.fail_lookup) {
+            return Err(ApiError::Network("offline".into()));
+        }
+        if let Some((started, release)) = s.held_lookup.take() {
+            let copy = s.drops.iter().find(|d| d.id == id).cloned().unwrap();
+            drop(s);
+            started.send(()).unwrap();
+            let _ = release.recv();
+            return Ok(copy);
+        }
         s.drops
             .iter()
             .find(|d| d.id == id)
@@ -913,6 +936,258 @@ fn legacy_refuses_a_second_live_wave_and_routes_typing() {
         Err(TransportError::Unsupported(_))
     ));
     drop(rx);
+}
+
+/// Edits a stored drop on the server and pushes only a reference to it.
+/// `newer` drops above it are already in the store.
+fn edit_by_reference(newer: i64, fail: bool) {
+    let h = LegacyHarness::new();
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    let (d, top) = {
+        let mut s = h.api.0.lock().unwrap();
+        let d = s.create("original");
+        for _ in 0..newer {
+            s.create("newer");
+        }
+        store.merge(WAVE, &s.drops).unwrap();
+        (d, s.drops.last().unwrap().serial_no)
+    };
+    store.add_coverage(WAVE, 0, top).unwrap();
+    // More than one page below the top, only its ID leads to the drop.
+    let last_page = h
+        .api
+        .wave_drops(
+            WAVE,
+            ApiPage::Older {
+                serial: top + 1,
+                limit: 200,
+            },
+        )
+        .unwrap();
+    assert_eq!(last_page.iter().any(|x| x.id == d.id), newer < 200);
+
+    let mut m = DeliveryManager::new(
+        vec![h.adapters[0].clone() as Arc<dyn Transport>],
+        None,
+        client_transport::sink::StoreSink { store: &mut store },
+    );
+    m.follow(WAVE).unwrap();
+    let _ = m.poll(Duration::from_millis(200));
+    let text = |s: &client_core::store::Store| s.get(WAVE, &d.id).unwrap().unwrap().content;
+    assert_eq!(text(m.sink.store), "original");
+    {
+        let mut s = h.api.0.lock().unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+        json["parts"][0]["content"] = "edited".into();
+        json["updated_at"] = (now_ms() + 1).into();
+        s.drops[0] = DropRecord::from_api(WAVE, &json).unwrap();
+        s.fail_lookup = fail;
+        s.sockets[0].lock().unwrap().push_back(Inbound::DropRef {
+            wave_id: WAVE.into(),
+            drop_id: d.id.clone(),
+            serial_no: d.serial_no,
+            update_type: "DROP_UPDATE".into(),
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && text(m.sink.store) != "edited" {
+        let _ = m.poll(Duration::from_millis(50));
+    }
+    assert!(!h.api.0.lock().unwrap().fail_lookup);
+    assert_eq!(text(m.sink.store), "edited");
+    assert_eq!(m.sink.store.count(WAVE).unwrap(), 1 + newer);
+}
+
+#[test]
+fn an_edit_by_reference_updates_the_cached_drop() {
+    edit_by_reference(0, false);
+}
+
+#[test]
+fn an_edit_by_reference_survives_a_failed_lookup() {
+    edit_by_reference(0, true);
+}
+
+#[test]
+fn an_edit_of_an_older_drop_updates_the_cached_drop() {
+    edit_by_reference(250, false);
+}
+
+#[test]
+fn an_edit_of_an_older_drop_survives_a_failed_lookup() {
+    edit_by_reference(250, true);
+}
+
+fn push_ref(h: &LegacyHarness, id: &str) {
+    h.api.0.lock().unwrap().sockets[0]
+        .lock()
+        .unwrap()
+        .push_back(Inbound::DropRef {
+            wave_id: WAVE.into(),
+            drop_id: id.into(),
+            serial_no: 1,
+            update_type: "DROP_UPDATE".into(),
+        });
+}
+
+#[test]
+fn a_slow_retry_does_not_hold_up_other_drops() {
+    let h = LegacyHarness::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.adapters[0]
+        .subscribe(Filter::wave(WAVE), None, tx)
+        .unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let wait = Duration::from_secs(10);
+    h.api.0.lock().unwrap().broken_lookups = Some((Duration::ZERO, started_tx.clone()));
+    for id in ["a", "b", "c"] {
+        push_ref(&h, id);
+        started.recv_timeout(wait).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(wait).unwrap().signal,
+            Signal::Resync { .. }
+        ));
+    }
+    // From here on every retry takes far longer than a drop may wait.
+    let slow = Duration::from_secs(3);
+    h.api.0.lock().unwrap().broken_lookups = Some((slow, started_tx));
+    started.recv_timeout(wait).unwrap();
+    let t = Instant::now();
+    h.api.0.lock().unwrap().create("unrelated");
+    loop {
+        if let Signal::LegacyDrop { drop, .. } = rx.recv_timeout(wait).unwrap().signal {
+            assert_eq!(drop.content, "unrelated");
+            break;
+        }
+    }
+    assert!(t.elapsed() < slow / 2, "{:?}", t.elapsed());
+}
+
+#[derive(Clone, Copy)]
+enum Stop {
+    Unsubscribe,
+    ReceiverGone,
+    Deleted,
+}
+
+/// After one failed lookup nothing may ask for the drop again.
+fn no_retry_after(stop: Stop) {
+    let h = LegacyHarness::new();
+    let a = &h.adapters[0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sub = a.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    let mut rx = Some(rx);
+    if matches!(stop, Stop::ReceiverGone) {
+        rx = None;
+    }
+    let (started_tx, started) = std::sync::mpsc::channel();
+    h.api.0.lock().unwrap().broken_lookups = Some((Duration::ZERO, started_tx));
+    push_ref(&h, "gone");
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    if let Some(rx) = &rx {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    match stop {
+        Stop::Unsubscribe => a.unsubscribe(sub),
+        Stop::ReceiverGone => {}
+        Stop::Deleted => h.api.0.lock().unwrap().sockets[0]
+            .lock()
+            .unwrap()
+            .push_back(Inbound::Deleted {
+                wave_id: WAVE.into(),
+                drop_id: "gone".into(),
+            }),
+    }
+    // The first retry would be due after one second.
+    assert!(started.recv_timeout(Duration::from_secs(2)).is_err());
+}
+
+#[test]
+fn unsubscribing_stops_the_retries() {
+    no_retry_after(Stop::Unsubscribe);
+}
+
+#[test]
+fn a_failed_send_to_the_last_receiver_stops_the_retries() {
+    no_retry_after(Stop::ReceiverGone);
+}
+
+#[test]
+fn a_deletion_stops_the_retries() {
+    no_retry_after(Stop::Deleted);
+}
+
+/// A retry has read the old copy when a newer edit or a deletion arrives.
+/// Its late answer must not reach the subscriber.
+fn a_late_answer(deleted: bool) {
+    let h = LegacyHarness::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.adapters[0]
+        .subscribe(Filter::wave(WAVE), None, tx)
+        .unwrap();
+    let wait = Duration::from_secs(5);
+    let d = h.api.0.lock().unwrap().create("old");
+    assert!(matches!(
+        rx.recv_timeout(wait).unwrap().signal,
+        Signal::LegacyDrop { .. }
+    ));
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    {
+        let mut s = h.api.0.lock().unwrap();
+        s.fail_lookup = true;
+        s.held_lookup = Some((started_tx, release_rx));
+    }
+    push_ref(&h, &d.id);
+    assert!(matches!(
+        rx.recv_timeout(wait).unwrap().signal,
+        Signal::Resync { .. }
+    ));
+    started.recv_timeout(wait).unwrap();
+
+    let event = if deleted {
+        Inbound::Deleted {
+            wave_id: WAVE.into(),
+            drop_id: d.id.clone(),
+        }
+    } else {
+        let mut json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+        json["parts"][0]["content"] = "newer".into();
+        json["updated_at"] = (now_ms() + 1).into();
+        Inbound::Drop {
+            wave_id: WAVE.into(),
+            drop: Box::new(DropRecord::from_api(WAVE, &json).unwrap()),
+            prev_serial: None,
+        }
+    };
+    h.api.0.lock().unwrap().sockets[0]
+        .lock()
+        .unwrap()
+        .push_back(event);
+    match rx.recv_timeout(wait).unwrap().signal {
+        Signal::Deleted { .. } => assert!(deleted),
+        Signal::LegacyDrop { drop, .. } => assert_eq!(drop.content, "newer"),
+        other => panic!("{other:?}"),
+    }
+    let before = h.adapters[0].stats().refs_fetched;
+    release.send(()).unwrap();
+    // The adapter has taken the answer once it counts the lookup.
+    let deadline = Instant::now() + wait;
+    while h.adapters[0].stats().refs_fetched == before {
+        assert!(Instant::now() < deadline, "the answer was never taken");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn a_late_answer_does_not_replace_a_newer_edit() {
+    a_late_answer(false);
+}
+
+#[test]
+fn a_late_answer_does_not_bring_back_a_deleted_drop() {
+    a_late_answer(true);
 }
 
 #[test]
