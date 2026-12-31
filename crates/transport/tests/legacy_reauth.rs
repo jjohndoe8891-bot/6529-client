@@ -78,6 +78,31 @@ fn wait(a: &LegacyAdapter, want: impl Fn(&LinkStatus) -> bool) -> LinkStatus {
     }
 }
 
+/// Without it the adapter would take the first renewal for another account.
+#[test]
+fn the_live_socket_says_whose_token_it_uses() {
+    use client_core::ws::{Purpose, WsOptions, WsTransport};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        assert!(ws.read().unwrap().to_string().contains("AUTHENTICATE"));
+        ws.send(tungstenite::Message::text(r#"{"type":"AUTHENTICATED"}"#))
+            .unwrap();
+        // Open until the client goes.
+        let _ = ws.read();
+    });
+    let opts = WsOptions::new(&url, Some("first".into()), Purpose::App);
+    let socket: Box<dyn LegacySocket> = Box::new(WsTransport::connect(opts).unwrap());
+    assert_eq!(
+        socket.identity(),
+        Some(client_core::session::identity_key(Some("first")))
+    );
+    drop(socket);
+    server.join().unwrap();
+}
+
 #[test]
 fn a_refused_link_waits_for_a_newer_token() {
     let socket = Refusing::default();

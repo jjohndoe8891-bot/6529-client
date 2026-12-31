@@ -10,6 +10,7 @@
 
 use client_codec::{cjson, eth, event, grant, hex};
 use client_core::api::{Api, ApiError, DropRecord, Nonce, Page as ApiPage, Session};
+use client_core::session::identity_key;
 use client_core::store::StoreError;
 use client_core::transport::{Inbound, Transport as FrameSource};
 use client_events::verify::{GrantProof, SignedEvent};
@@ -447,12 +448,14 @@ fn a_failed_first_catch_up_is_repeated() {
 
 /// A sink whose next `fail` writes fail, as when the disk is full.
 #[derive(Default)]
-struct FailingSink {
-    inner: MemorySink,
+struct FailingSink<S = MemorySink> {
+    inner: S,
     fail: usize,
+    /// Drops with one of these contents fail as long as they are listed.
+    refuse: Vec<&'static str>,
 }
 
-impl FailingSink {
+impl<S> FailingSink<S> {
     fn write(&mut self) -> Result<(), StoreError> {
         if self.fail > 0 {
             self.fail -= 1;
@@ -462,7 +465,7 @@ impl FailingSink {
     }
 }
 
-impl SyncIndex for FailingSink {
+impl<S: SyncIndex> SyncIndex for FailingSink<S> {
     fn events_in(&self, wave: &WaveRef, w: TimeWindow) -> Vec<(u64, client_events::EventId)> {
         self.inner.events_in(wave, w)
     }
@@ -471,9 +474,14 @@ impl SyncIndex for FailingSink {
     }
 }
 
-impl EventSink for FailingSink {
+impl<S: EventSink> EventSink for FailingSink<S> {
     fn put(&mut self, item: &Envelope) -> Result<bool, StoreError> {
         self.write()?;
+        if let Envelope::Legacy(d) = item
+            && self.refuse.contains(&d.content.as_str())
+        {
+            return Err(StoreError("disk full".into()));
+        }
         self.inner.put(item)
     }
     fn remove(&mut self, wave: &WaveRef, target: &ItemRef) -> Result<(), StoreError> {
@@ -647,17 +655,238 @@ fn failed_updates_and_deletions_are_tried_again() {
     assert_eq!(m.sink.inner.legacy_count(WAVE), 1);
 }
 
+/// The server's copy of `d` after an edit.
+fn edited(d: &DropRecord, content: &str, updated_at: Option<i64>) -> DropRecord {
+    let mut json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+    json["parts"][0]["content"] = content.into();
+    json["updated_at"] = updated_at.into();
+    DropRecord::from_api(WAVE, &json).unwrap()
+}
+
+/// Polls until `done` accepts a delivery, and returns everything delivered.
+fn deliveries_until<S: EventSink>(
+    m: &mut DeliveryManager<S>,
+    done: impl Fn(&Delivery) -> bool,
+) -> Vec<Delivery> {
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut out = Vec::new();
+    while !out.iter().any(&done) {
+        assert!(Instant::now() < end, "{out:?}");
+        out.extend(m.poll(Duration::from_millis(20)));
+    }
+    out
+}
+
+/// The key of a drop version that was stored for the first time.
+fn new_key(d: &Delivery) -> Option<&DedupeKey> {
+    match d {
+        Delivery::New { key, .. } => Some(key),
+        _ => None,
+    }
+}
+
+type Failing<'a> = DeliveryManager<FailingSink<client_transport::sink::StoreSink<'a>>>;
+
+/// Two sources and a store with revision 1 of a drop. A retry of source A
+/// has read revision 2 and is held when source B brings revision 3, which
+/// the store refuses. `next` gets the manager, revisions 2 and 3, source B's
+/// inbox and the release of A's answer.
+fn a_newer_write_waits(
+    second: impl Fn(&DropRecord) -> Option<i64>,
+    third: impl Fn(&DropRecord) -> Option<i64>,
+    next: impl FnOnce(
+        &mut Failing<'_>,
+        [&DropRecord; 2],
+        &Mutex<VecDeque<Inbound>>,
+        &std::sync::mpsc::Sender<()>,
+    ),
+) {
+    let h = LegacyHarness::new();
+    let wait = Duration::from_secs(10);
+    let first = h.api.0.lock().unwrap().create("one");
+    let two = edited(&first, "two", second(&first));
+    let three = edited(&first, "three", third(&first));
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    store.merge(WAVE, std::slice::from_ref(&first)).unwrap();
+    let mut m = DeliveryManager::new(
+        h.sources(),
+        None,
+        FailingSink {
+            inner: client_transport::sink::StoreSink { store: &mut store },
+            fail: 0,
+            refuse: vec!["three"],
+        },
+    );
+    m.follow(WAVE).unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let b = {
+        let mut s = h.api.0.lock().unwrap();
+        s.drops[0] = two.clone();
+        s.fail_lookup = true;
+        s.held_lookup = Some((started_tx, release_rx));
+        s.sockets[1].clone()
+    };
+    push_ref(&h, &first.id);
+    started.recv_timeout(wait).unwrap();
+    b.lock().unwrap().push_back(Inbound::Drop {
+        wave_id: WAVE.into(),
+        drop: Box::new(three.clone()),
+        prev_serial: None,
+    });
+    deliveries_until(&mut m, |d| matches!(d, Delivery::Unsaved { .. }));
+    next(&mut m, [&two, &three], &b, &release);
+}
+
+fn stored(m: &Failing<'_>, d: &DropRecord) -> Option<String> {
+    let drop = m.sink.inner.store.get(WAVE, &d.id).unwrap();
+    drop.map(|d| d.content)
+}
+
+/// The store takes revision 2 while 3 still waits. Then it takes 3.
+fn a_waiting_revision_outlives_an_older_answer(
+    second: impl Fn(&DropRecord) -> Option<i64>,
+    third: impl Fn(&DropRecord) -> Option<i64>,
+) {
+    a_newer_write_waits(second, third, |m, [two, three], _, release| {
+        release.send(()).unwrap();
+        let from_a = |d: &Delivery| match d {
+            Delivery::New { source, .. } | Delivery::Updated { source, .. } => {
+                source == "legacy:fake-0"
+            }
+            _ => false,
+        };
+        deliveries_until(m, from_a);
+        assert_eq!(stored(m, two).as_deref(), Some("two"));
+        m.sink.refuse.clear();
+        let end = Instant::now() + Duration::from_secs(10);
+        while stored(m, three).as_deref() != Some("three") {
+            assert!(Instant::now() < end, "revision 3 was lost");
+            let _ = m.poll(Duration::from_millis(20));
+        }
+        let _ = m.poll(Duration::from_millis(100));
+        assert_eq!(stored(m, three).as_deref(), Some("three"));
+    });
+}
+
+#[test]
+fn a_waiting_edit_outlives_an_older_edit_from_another_source() {
+    a_waiting_revision_outlives_an_older_answer(
+        |d| Some(d.created_at + 1),
+        |d| Some(d.created_at + 2),
+    );
+}
+
+/// An edit in the millisecond of the creation has the dedupe key of the
+/// unedited drop, so only the revisions tell the two apart.
+#[test]
+fn a_waiting_edit_outlives_an_unedited_copy_with_the_same_key() {
+    a_waiting_revision_outlives_an_older_answer(|_| None, |d| Some(d.created_at));
+}
+
+/// The store refuses both revisions, in either order. Only revision 3 is
+/// written later: revision 2 must not follow it.
+fn only_the_newest_waiting_revision_is_written(older_first: bool) {
+    let h = LegacyHarness::new();
+    let first = h.api.0.lock().unwrap().create("one");
+    let two = edited(&first, "two", Some(first.created_at + 1));
+    let three = edited(&first, "three", Some(first.created_at + 2));
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    store.merge(WAVE, std::slice::from_ref(&first)).unwrap();
+    let mut m = DeliveryManager::new(
+        h.sources(),
+        None,
+        FailingSink {
+            inner: client_transport::sink::StoreSink { store: &mut store },
+            fail: 0,
+            refuse: vec!["two", "three"],
+        },
+    );
+    m.follow(WAVE).unwrap();
+    let order = if older_first {
+        [&two, &three]
+    } else {
+        [&three, &two]
+    };
+    for (i, d) in order.into_iter().enumerate() {
+        h.api.0.lock().unwrap().sockets[i]
+            .lock()
+            .unwrap()
+            .push_back(Inbound::Drop {
+                wave_id: WAVE.into(),
+                drop: Box::new(d.clone()),
+                prev_serial: None,
+            });
+        let source = format!("legacy:fake-{i}");
+        deliveries_until(
+            &mut m,
+            |d| matches!(d, Delivery::Unsaved { source: s, .. } if *s == source),
+        );
+    }
+    m.sink.refuse.clear();
+    // One pass writes everything that waits.
+    let out = deliveries_until(&mut m, |d| new_key(d).is_some());
+    let written: Vec<_> = out.iter().filter_map(new_key).collect();
+    assert_eq!(written, [&DedupeKey::of_drop(&three)]);
+    assert_eq!(stored(&m, &three).as_deref(), Some("three"));
+}
+
+#[test]
+fn an_older_failed_edit_does_not_wait_beside_a_newer_one() {
+    only_the_newest_waiting_revision_is_written(false);
+}
+
+#[test]
+fn a_newer_failed_edit_replaces_an_older_one() {
+    only_the_newest_waiting_revision_is_written(true);
+}
+
+#[test]
+fn a_deletion_ends_a_waiting_edit_and_outlives_an_older_answer() {
+    a_newer_write_waits(
+        |d| Some(d.created_at + 1),
+        |d| Some(d.created_at + 2),
+        |m, [two, three], b, release| {
+            b.lock().unwrap().push_back(Inbound::Deleted {
+                wave_id: WAVE.into(),
+                drop_id: three.id.clone(),
+            });
+            deliveries_until(m, |d| matches!(d, Delivery::Removed { .. }));
+            assert_eq!(stored(m, three), None);
+            m.sink.refuse.clear();
+            release.send(()).unwrap();
+            let older = DedupeKey::of_drop(two);
+            let mut out = deliveries_until(m, |d| new_key(d) == Some(&older));
+            // Past the retry delay: revision 3 no longer waits.
+            let end = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < end {
+                out.extend(m.poll(Duration::from_millis(50)));
+            }
+            let newer = DedupeKey::of_drop(three);
+            assert_eq!(count(&out, |d| new_key(d) == Some(&newer)), 0, "{out:?}");
+            assert_eq!(stored(m, three), None);
+        },
+    );
+}
+
 // ------------------------------------------------- a fake 6529.io for legacy
+
+/// Tells that a call has begun, then holds it until it is released.
+type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[derive(Default)]
 struct Server {
+    /// The sockets fail until they get another token.
+    refused: bool,
+    /// The next frame read from a socket is held before the adapter gets it.
+    held_frame: Option<Gate>,
     /// The next lookup by ID fails.
     fail_lookup: bool,
     /// Every lookup by ID is announced here and fails after this delay.
     broken_lookups: Option<(Duration, std::sync::mpsc::Sender<String>)>,
     /// The next successful lookup reads its copy, reports that it runs and
     /// answers only once it is released.
-    held_lookup: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    held_lookup: Option<Gate>,
     drops: Vec<DropRecord>,
     serial: i64,
     sockets: Vec<Arc<Mutex<VecDeque<Inbound>>>>,
@@ -774,7 +1003,26 @@ impl LegacyRest for FakeApi {
     }
 }
 
+/// An unsigned access token for `sub`, issued at `iat`.
+fn token(sub: &str, iat: i64) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let claims = serde_json::json!({"sub": sub, "iat": iat}).to_string();
+    let bits: Vec<u8> = claims
+        .bytes()
+        .flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1))
+        .collect();
+    let payload: String = bits
+        .chunks(6)
+        .map(|c| c.iter().fold(0, |n, bit| n << 1 | bit) << (6 - c.len()))
+        .map(|n| char::from(A[usize::from(n)]))
+        .collect();
+    format!("header.{payload}.signature")
+}
+
 struct FakeSocket {
+    api: FakeApi,
+    /// Whose token the socket was opened with, if it can say.
+    identity: Option<String>,
     inbox: Arc<Mutex<VecDeque<Inbound>>>,
     down_until: Option<Instant>,
 }
@@ -794,9 +1042,18 @@ impl FrameSource for FakeSocket {
             self.down_until = None;
             return Ok(Some(Inbound::Reconnected));
         }
+        if self.api.0.lock().unwrap().refused {
+            return Err("the server refused the access token".into());
+        }
         let got = self.inbox.lock().unwrap().pop_front();
         if got.is_none() {
             std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            return Ok(None);
+        }
+        let gate = self.api.0.lock().unwrap().held_frame.take();
+        if let Some((started, release)) = gate {
+            started.send(()).unwrap();
+            let _ = release.recv();
         }
         Ok(got)
     }
@@ -812,6 +1069,12 @@ impl LegacySocket for FakeSocket {
     fn is_connected(&self) -> bool {
         self.down_until.is_none()
     }
+    fn reauthenticate(&mut self, _: String) {
+        self.api.0.lock().unwrap().refused = false;
+    }
+    fn identity(&self) -> Option<String> {
+        self.identity.clone()
+    }
 }
 
 struct LegacyHarness {
@@ -823,6 +1086,11 @@ struct LegacyHarness {
 
 impl LegacyHarness {
     fn new() -> LegacyHarness {
+        LegacyHarness::signed_in(Some(&token("alice", 1)))
+    }
+
+    /// Sockets opened with this token; `None` when they cannot say.
+    fn signed_in(token: Option<&str>) -> LegacyHarness {
         let api = FakeApi::default();
         let adapters = (0..2)
             .map(|i| {
@@ -832,6 +1100,8 @@ impl LegacyHarness {
                     format!("legacy:fake-{i}"),
                     Arc::new(api.clone()),
                     Box::new(FakeSocket {
+                        api: api.clone(),
+                        identity: token.map(|t| identity_key(Some(t))),
                         inbox,
                         down_until: None,
                     }),
@@ -1188,6 +1458,181 @@ fn a_late_answer_does_not_replace_a_newer_edit() {
 #[test]
 fn a_late_answer_does_not_bring_back_a_deleted_drop() {
     a_late_answer(true);
+}
+
+/// How far the work for a pushed reference has come when things change.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// The socket has read the frame; the adapter has not handled it.
+    Frame,
+    /// The first lookup is running.
+    First,
+    /// The retry of one drop is running and holds up that of a second.
+    Retries,
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    /// Unsubscribe, then follow the same Wave again.
+    Reopen,
+    /// Follow the Wave a second time, then end the first subscription.
+    Handover,
+    /// A token of another account.
+    Account,
+    /// An empty token: signed out.
+    SignOut,
+    Close,
+    /// A rotated token of the same account.
+    Renewal,
+    /// The server refuses the token; then one of this wallet follows.
+    Refused(&'static str),
+}
+
+/// Holds the work for edited drops at `stage`, applies `change`, releases
+/// the work and returns how many edits arrive, out of how many. A reference
+/// pushed after that must arrive in any case, unless the adapter is closed.
+fn edits_after(h: &LegacyHarness, stage: Stage, change: Change) -> (usize, usize) {
+    let wait = Duration::from_secs(10);
+    let a = &h.adapters[0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sub = a.subscribe(Filter::wave(WAVE), None, tx.clone()).unwrap();
+    let edits = if stage == Stage::Retries { 2 } else { 1 };
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gate = Some((started_tx, release_rx));
+    let ids: Vec<String> = {
+        let mut s = h.api.0.lock().unwrap();
+        // Only this adapter's socket may meet the gate.
+        s.sockets.truncate(1);
+        for _ in 0..edits {
+            s.create("old");
+        }
+        for d in &mut s.drops {
+            *d = edited(d, "edited", Some(d.created_at + 1));
+        }
+        s.drops.iter().map(|d| d.id.clone()).collect()
+    };
+    // The drops themselves arrive first.
+    for _ in 0..edits {
+        rx.recv_timeout(wait).unwrap();
+    }
+    let resync = || {
+        let signal = rx.recv_timeout(wait).unwrap().signal;
+        assert!(matches!(signal, Signal::Resync { .. }), "{signal:?}");
+    };
+    {
+        let mut s = h.api.0.lock().unwrap();
+        s.fail_lookup = stage == Stage::Retries;
+        match stage {
+            Stage::Frame => s.held_frame = gate,
+            Stage::First | Stage::Retries => s.held_lookup = gate,
+        }
+    }
+    push_ref(h, &ids[0]);
+    if stage == Stage::Retries {
+        resync();
+    }
+    started.recv_timeout(wait).unwrap();
+    if stage == Stage::Retries {
+        // Queued: only one retry runs at a time.
+        h.api.0.lock().unwrap().fail_lookup = true;
+        push_ref(h, &ids[1]);
+        resync();
+    }
+
+    let reopen = || a.subscribe(Filter::wave(WAVE), None, tx.clone()).unwrap();
+    match change {
+        Change::Reopen => {
+            a.unsubscribe(sub);
+            reopen();
+        }
+        Change::Handover => {
+            reopen();
+            a.unsubscribe(sub);
+        }
+        Change::Account => a.reauthenticate(token("bob", 2)),
+        Change::SignOut => a.reauthenticate(String::new()),
+        Change::Close => a.close(),
+        Change::Renewal => a.reauthenticate(token("Alice", 2)),
+        Change::Refused(next) => {
+            h.api.0.lock().unwrap().refused = true;
+            let end = Instant::now() + wait;
+            while !matches!(a.status(), LinkStatus::Failed(_)) {
+                assert!(Instant::now() < end, "{:?}", a.status());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            a.reauthenticate(token(next, 2));
+        }
+    }
+    release.send(()).unwrap();
+
+    // The queued retry is due one second after its first lookup.
+    let end = Instant::now() + Duration::from_secs(if edits == 2 { 3 } else { 1 });
+    let mut arrived = 0;
+    while let Ok(t) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if let Signal::LegacyDrop { drop, .. } = t.signal {
+            assert_eq!(drop.content, "edited");
+            arrived += 1;
+        }
+    }
+    if !matches!(change, Change::Close) {
+        push_ref(h, &ids[0]);
+        let signal = rx.recv_timeout(wait).unwrap().signal;
+        assert!(matches!(signal, Signal::LegacyDrop { .. }), "{signal:?}");
+    }
+    (arrived, edits)
+}
+
+#[test]
+fn retries_end_with_their_subscription() {
+    for change in [Change::Reopen, Change::Handover] {
+        let h = LegacyHarness::new();
+        assert_eq!(edits_after(&h, Stage::Retries, change), (0, 2));
+    }
+}
+
+#[test]
+fn a_first_lookup_ends_with_its_subscription() {
+    for change in [Change::Reopen, Change::Handover, Change::Close] {
+        let h = LegacyHarness::new();
+        assert_eq!(edits_after(&h, Stage::First, change), (0, 1));
+    }
+}
+
+#[test]
+fn retries_end_with_the_account() {
+    for change in [Change::Account, Change::SignOut, Change::Refused("bob")] {
+        let h = LegacyHarness::new();
+        assert_eq!(edits_after(&h, Stage::Retries, change), (0, 2));
+    }
+}
+
+#[test]
+fn a_first_lookup_ends_with_the_account() {
+    for stage in [Stage::Frame, Stage::First] {
+        let h = LegacyHarness::new();
+        assert_eq!(edits_after(&h, stage, Change::Account), (0, 1));
+    }
+}
+
+#[test]
+fn a_renewed_token_keeps_every_lookup() {
+    for (stage, change) in [
+        (Stage::Frame, Change::Renewal),
+        (Stage::First, Change::Renewal),
+        (Stage::Retries, Change::Renewal),
+        (Stage::Retries, Change::Refused("alice")),
+    ] {
+        let h = LegacyHarness::new();
+        let (arrived, edits) = edits_after(&h, stage, change);
+        assert_eq!(arrived, edits);
+    }
+}
+
+#[test]
+fn a_token_ends_the_retries_of_an_unknown_account() {
+    let h = LegacyHarness::signed_in(None);
+    assert_eq!(edits_after(&h, Stage::Retries, Change::Renewal), (0, 2));
 }
 
 #[test]
