@@ -400,18 +400,7 @@ fn emit(
     pick: impl Fn(&Filter) -> bool,
     signal: &Signal,
 ) {
-    shared.subs.retain(|s| {
-        !pick(&s.filter)
-            || s.to
-                .send(Tagged {
-                    source: source.clone(),
-                    sub: s.id,
-                    signal: signal.clone(),
-                    received,
-                })
-                .is_ok()
-    });
-    prune_refs(shared);
+    emit_all(shared, source, received, pick, |_| signal.clone());
 }
 
 fn emit_all(
@@ -421,8 +410,18 @@ fn emit_all(
     pick: impl Fn(&Filter) -> bool,
     make: impl Fn(SubId) -> Signal,
 ) {
+    emit_to(shared, source, received, |s| pick(&s.filter), make);
+}
+
+fn emit_to(
+    shared: &mut Shared,
+    source: &SourceId,
+    received: Instant,
+    pick: impl Fn(&SubEntry) -> bool,
+    make: impl Fn(SubId) -> Signal,
+) {
     shared.subs.retain(|s| {
-        !pick(&s.filter)
+        !pick(s)
             || s.to
                 .send(Tagged {
                     source: source.clone(),
@@ -453,13 +452,55 @@ fn end_lookups(shared: &mut Shared) {
     shared.pending_refs.clear();
 }
 
+/// The result of a lookup goes only to `subs`, those that were open when its
+/// reference arrived. A later one catches up by itself when it opens.
+fn deliver_ref(
+    shared: &mut Shared,
+    source: &SourceId,
+    received: Instant,
+    drop: DropRecord,
+    subs: &[SubId],
+) {
+    shared.pending_refs.remove(&drop.id);
+    let wave = drop.wave_id.to_ascii_lowercase();
+    // The mark says what every subscription has seen.
+    let all = shared
+        .subs
+        .iter()
+        .all(|x| !x.filter.has_wave(&wave) || subs.contains(&x.id));
+    if all {
+        let h = shared.hwm.entry(wave.clone()).or_insert(drop.serial_no);
+        *h = (*h).max(drop.serial_no);
+    }
+    shared.stats.drops += 1;
+    let signal = drop_signal(source, drop, LegacyFrameKind::Ref);
+    emit_to(
+        shared,
+        source,
+        received,
+        |x| subs.contains(&x.id) && x.filter.has_wave(&wave),
+        |_| signal.clone(),
+    );
+}
+
+fn drop_signal(source: &SourceId, drop: DropRecord, frame: LegacyFrameKind) -> Signal {
+    Signal::LegacyDrop {
+        cursor: Cursor {
+            source: source.clone(),
+            wave: drop.wave_id.clone(),
+            at: Position::Serial(drop.serial_no),
+        },
+        drop: Box::new(drop),
+        frame,
+    }
+}
+
 fn deliver_drop(
     shared: &mut Shared,
     source: &SourceId,
     received: Instant,
     drop: DropRecord,
     prev: Option<Option<i64>>,
-    frame: LegacyFrameKind,
 ) {
     shared.pending_refs.remove(&drop.id);
     let wave = drop.wave_id.to_ascii_lowercase();
@@ -483,15 +524,7 @@ fn deliver_drop(
         have.map_or(drop.serial_no, |h| h.max(drop.serial_no)),
     );
     shared.stats.drops += 1;
-    let signal = Signal::LegacyDrop {
-        cursor: Cursor {
-            source: source.clone(),
-            wave: drop.wave_id.clone(),
-            at: Position::Serial(drop.serial_no),
-        },
-        drop: Box::new(drop),
-        frame,
-    };
+    let signal = drop_signal(source, drop, LegacyFrameKind::Update);
     emit(shared, source, received, |f| f.has_wave(&wave), &signal);
 }
 
@@ -513,14 +546,7 @@ fn handle(
                 s.stats.dropped_for_test += 1;
                 return;
             }
-            deliver_drop(
-                &mut s,
-                source,
-                received,
-                *drop,
-                prev_serial,
-                LegacyFrameKind::Update,
-            );
+            deliver_drop(&mut s, source, received, *drop, prev_serial);
         }
         Inbound::DropRef {
             wave_id, drop_id, ..
@@ -544,7 +570,7 @@ fn handle(
             }
             s.pending_refs.remove(&drop_id);
             match fetched {
-                Ok(d) => deliver_drop(&mut s, source, received, d, None, LegacyFrameKind::Ref),
+                Ok(d) => deliver_ref(&mut s, source, received, d, &subs),
                 Err(e) => {
                     if e.retryable() && s.pending_refs.len() < MAX_PENDING {
                         let delay = Duration::from_secs(1);
@@ -553,7 +579,7 @@ fn handle(
                             drop_id,
                             PendingRef {
                                 wave: wave_id.clone(),
-                                subs,
+                                subs: subs.clone(),
                                 due: Instant::now() + delay,
                                 delay,
                                 generation,
@@ -561,11 +587,11 @@ fn handle(
                         );
                     }
                     s.stats.resyncs += 1;
-                    emit_all(
+                    emit_to(
                         &mut s,
                         source,
                         received,
-                        |f| f.has_wave(&wave_id),
+                        |x| subs.contains(&x.id),
                         |sub| Signal::Resync {
                             sub,
                             reason: ResyncReason::FetchFailed,
@@ -708,14 +734,7 @@ fn retry_reference(
         {
             match result {
                 Ok(Ok(d)) if d.id == id && d.wave_id.eq_ignore_ascii_case(&pending.wave) => {
-                    deliver_drop(
-                        &mut s,
-                        source,
-                        Instant::now(),
-                        d,
-                        None,
-                        LegacyFrameKind::Ref,
-                    );
+                    deliver_ref(&mut s, source, Instant::now(), d, &pending.subs);
                 }
                 Ok(Err(e)) if e.retryable() => {
                     pending.delay = (pending.delay * 2).min(MAX_RETRY_DELAY);

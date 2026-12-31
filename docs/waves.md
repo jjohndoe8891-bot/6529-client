@@ -50,7 +50,7 @@ When live sync reconnects, it also reads one page ending at the previous high se
 
 [`LiveSync`](../crates/core/src/live.rs) treats a pushed drop without `prev_serial_no` as the next one only after a complete catch-up. If a catch-up or a fetch fails, or a drop frame cannot be read, the next such drop runs a catch-up before the known range grows.
 
-To recover edits that history after the cursor can miss, the 6529 adapter keeps up to 256 failed drop IDs in memory while it follows a Wave. It retries temporary lookup failures one at a time and doubles the delay from one second to a maximum of five minutes. It forgets an ID when every subscription that was open when the reference arrived has ended, or when it is given another account's token. A renewed token for the same account keeps the IDs.
+To recover edits that history after the cursor can miss, the 6529 adapter keeps up to 256 failed drop IDs in memory while it follows a Wave. It retries temporary lookup failures one at a time and doubles the delay from one second to a maximum of five minutes. It forgets an ID when every subscription that was open when the reference arrived has ended, or when it is given another account's token. A renewed token for the same account keeps the IDs. The result goes only to the subscriptions that were open when the reference arrived.
 
 ## Delivery from several sources
 

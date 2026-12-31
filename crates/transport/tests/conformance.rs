@@ -885,7 +885,8 @@ struct Server {
     /// Every lookup by ID is announced here and fails after this delay.
     broken_lookups: Option<(Duration, std::sync::mpsc::Sender<String>)>,
     /// The next successful lookup reads its copy, reports that it runs and
-    /// answers only once it is released.
+    /// answers only once it is released. It fails if `fail_lookup` was set
+    /// in the meantime.
     held_lookup: Option<Gate>,
     drops: Vec<DropRecord>,
     serial: i64,
@@ -960,6 +961,9 @@ impl Api for FakeApi {
             drop(s);
             started.send(()).unwrap();
             let _ = release.recv();
+            if std::mem::take(&mut self.0.lock().unwrap().fail_lookup) {
+                return Err(ApiError::Network("offline".into()));
+            }
             return Ok(copy);
         }
         s.drops
@@ -1614,6 +1618,137 @@ fn a_first_lookup_ends_with_the_account() {
         assert_eq!(edits_after(&h, stage, Change::Account), (0, 1));
         // The reference pushed afterwards needs one lookup of its own.
         assert_eq!(h.adapters[0].stats().refs_fetched, lookups + 1);
+    }
+}
+
+/// B follows the Wave while a lookup for A is running. Its answer, or the
+/// resync after a failure, is for A only. The next new drop reaches both.
+fn joined_during_a_lookup(retry: bool, fails: bool, a_gone: bool) {
+    let h = LegacyHarness::new();
+    let adapter = &h.adapters[0];
+    let wait = Duration::from_secs(10);
+    let next = |rx: &std::sync::mpsc::Receiver<Tagged>| rx.recv_timeout(wait).unwrap().signal;
+    let is = |signal: Signal, want: &str| match signal {
+        Signal::LegacyDrop { drop, .. } => assert_eq!(drop.content, want),
+        other => panic!("{other:?} instead of {want}"),
+    };
+    let (tx, a) = std::sync::mpsc::channel();
+    adapter.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    let d = h.api.0.lock().unwrap().create("old");
+    is(next(&a), "old");
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    {
+        let mut s = h.api.0.lock().unwrap();
+        s.drops[0] = edited(&d, "edited", Some(d.created_at + 1));
+        s.fail_lookup = retry;
+        s.held_lookup = Some((started_tx, release_rx));
+    }
+    push_ref(&h, &d.id);
+    if retry {
+        assert!(matches!(next(&a), Signal::Resync { .. }));
+    }
+    started.recv_timeout(wait).unwrap();
+
+    let (tx, b) = std::sync::mpsc::channel();
+    adapter.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    let a = (!a_gone).then_some(a);
+    h.api.0.lock().unwrap().fail_lookup = fails;
+    let before = adapter.stats().refs_fetched;
+    release.send(()).unwrap();
+    let end = Instant::now() + wait;
+    while adapter.stats().refs_fetched == before {
+        assert!(Instant::now() < end, "the answer was never taken");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.api.0.lock().unwrap().create("new");
+    // Nothing came before it.
+    is(next(&b), "new");
+    if let Some(a) = a {
+        if !fails {
+            is(next(&a), "edited");
+        } else if !retry {
+            assert!(matches!(next(&a), Signal::Resync { .. }));
+        }
+        is(next(&a), "new");
+    }
+}
+
+#[test]
+fn a_first_lookup_answers_only_its_own_subscriptions() {
+    for a_gone in [false, true] {
+        joined_during_a_lookup(false, false, a_gone);
+        joined_during_a_lookup(false, true, a_gone);
+    }
+}
+
+#[test]
+fn a_retry_answers_only_its_own_subscriptions() {
+    for a_gone in [false, true] {
+        joined_during_a_lookup(true, false, a_gone);
+        joined_during_a_lookup(true, true, a_gone);
+    }
+}
+
+/// The looked-up drop is new, and B did not get it. The next drop names it
+/// as the previous one, so B must hear of a gap.
+#[test]
+fn a_new_drop_for_one_subscription_is_a_gap_for_a_later_one() {
+    let h = LegacyHarness::new();
+    let adapter = &h.adapters[0];
+    let wait = Duration::from_secs(10);
+    let (tx, a) = std::sync::mpsc::channel();
+    adapter.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    h.api.0.lock().unwrap().create("one");
+    a.recv_timeout(wait).unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let two = {
+        let mut s = h.api.0.lock().unwrap();
+        s.held_lookup = Some((started_tx, release_rx));
+        // Only the reference to the second drop is pushed.
+        let sockets = std::mem::take(&mut s.sockets);
+        let two = s.create("two");
+        s.sockets = sockets;
+        two
+    };
+    push_ref(&h, &two.id);
+    started.recv_timeout(wait).unwrap();
+    let (tx, b) = std::sync::mpsc::channel();
+    adapter.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    release.send(()).unwrap();
+    h.api.0.lock().unwrap().create("three");
+    let signal = b.recv_timeout(wait).unwrap().signal;
+    assert!(matches!(signal, Signal::Gap { .. }), "{signal:?}");
+}
+
+#[test]
+fn a_looked_up_drop_of_another_wave_is_not_delivered() {
+    let h = LegacyHarness::new();
+    let adapter = &h.adapters[0];
+    let wait = Duration::from_secs(10);
+    let (tx, rx) = std::sync::mpsc::channel();
+    adapter.subscribe(Filter::wave(WAVE), None, tx).unwrap();
+    let mut s = h.api.0.lock().unwrap();
+    let d = s.create("old");
+    let json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+    s.drops[0] = DropRecord::from_api("another-wave", &json).unwrap();
+    s.drops[0].wave_id = "another-wave".into();
+    drop(s);
+    push_ref(&h, &d.id);
+    let end = Instant::now() + wait;
+    while adapter.stats().refs_fetched == 0 {
+        assert!(Instant::now() < end, "the lookup never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.api.0.lock().unwrap().create("new");
+    for want in ["old", "new"] {
+        match rx.recv_timeout(wait).unwrap().signal {
+            Signal::LegacyDrop { drop, .. } => {
+                assert_eq!((drop.wave_id.as_str(), drop.content.as_str()), (WAVE, want));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
 
