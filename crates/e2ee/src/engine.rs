@@ -11,6 +11,7 @@ use crate::api::{ApiDevice, E2eeApi};
 use crate::directory::DeviceDirectory;
 use crate::error::{E2eeError, Result};
 use crate::mls::MlsClient;
+use crate::payload::PayloadBody;
 use crate::records::SuiteMove;
 use crate::records::{
     DeviceGrant, Platform, StoredDevice, StoredGroup, StoredMessage, StoredOutboxItem,
@@ -436,12 +437,38 @@ impl Engine {
         for rt in groups.iter() {
             // A confirmed deletion cannot be refused later. Retain ordering
             // metadata for late log pages, but never persist a rollback copy
-            // of the deleted content while waiting for the log to catch up.
+            // of the deleted content, or the text of an own edit of it, while
+            // waiting for the log to catch up.
             let mut record = rt.record.clone();
-            for payload in record.sent_changes.values() {
-                if let crate::payload::PayloadBody::Del { target } = &payload.body
-                    && let Some(m) = record.settled.get_mut(target)
+            let deleted: BTreeSet<String> = record
+                .sent_changes
+                .values()
+                .filter_map(|p| match &p.body {
+                    PayloadBody::Del { target } => Some(target.clone()),
+                    _ => None,
+                })
+                .chain(
+                    record
+                        .settled
+                        .iter()
+                        .filter(|(_, m)| m.deleted)
+                        .map(|(id, _)| id.clone()),
+                )
+                .collect();
+            for payload in record.sent_changes.values_mut() {
+                if let PayloadBody::Edit {
+                    target,
+                    text,
+                    mentions,
+                } = &mut payload.body
+                    && deleted.contains(target)
                 {
+                    text.clear();
+                    mentions.clear();
+                }
+            }
+            for target in &deleted {
+                if let Some(m) = record.settled.get_mut(target) {
                     m.text.clear();
                     m.mentions.clear();
                     m.attachments.clear();
