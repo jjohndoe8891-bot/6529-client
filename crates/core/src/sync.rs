@@ -320,6 +320,7 @@ pub(crate) mod tests {
         pub account: Mutex<Option<String>>,
         pub fail_next_create: Mutex<Option<ApiError>>,
         pub fail_next_drops: Mutex<Option<ApiError>>,
+        pub fail_refresh: Mutex<bool>,
         pub fail_next_lookup: Mutex<Option<ApiError>>,
         /// Behave like a server before R11-5 (no client_drop_id).
         pub no_client_drop_id: Mutex<bool>,
@@ -375,6 +376,11 @@ pub(crate) mod tests {
 
         fn wave_drops(&self, wave_id: &str, page: Page) -> Result<Vec<DropRecord>, ApiError> {
             *self.calls.lock().unwrap() += 1;
+            if matches!(page, Page::Older { .. })
+                && std::mem::take(&mut *self.fail_refresh.lock().unwrap())
+            {
+                return Err(ApiError::Network("offline".into()));
+            }
             if let Some(e) = self.fail_next_drops.lock().unwrap().take() {
                 return Err(e);
             }
